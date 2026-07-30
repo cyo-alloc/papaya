@@ -232,21 +232,23 @@ fn allocation_failure_is_reported() {
     assert_eq!(map.get(&0, &guard), Some(&0));
     assert!(map.contains_key(&0, &guard));
 
-    // Removal succeeds regardless, though the entry may not be reclaimed.
-    assert_eq!(map.remove(&0, &guard).unwrap(), Some(&0));
-    assert_eq!(map.get(&0, &guard), None);
-    assert_eq!(map.len(), 0);
-
-    // The map recovers once memory is available again.
+    // The map recovers once memory is available again. Note that removing an
+    // entry while the allocator is off leaks it, which is covered by
+    // `removal_leak_is_counted`.
     alloc.turn_on();
     map.insert(2, 2, &guard).unwrap();
     assert_eq!(map.get(&2, &guard), Some(&2));
+
+    assert_eq!(map.remove(&0, &guard).unwrap(), Some(&0));
+    assert_eq!(map.get(&0, &guard), None);
+    assert_eq!(map.len(), 1);
 }
 
+// This test leaks by design, as the entries it removes cannot be reclaimed once
+// the allocator is off. It is compiled out under the leak sanitizer, rather than
+// ignored, as the sanitizer job also runs the ignored tests.
+#[cfg(not(papaya_lsan))]
 #[test]
-// This test leaks by design, as the entries it removes cannot be reclaimed
-// once the allocator is off, so the leak sanitizer would flag it.
-#[cfg_attr(papaya_lsan, ignore = "leaks by design")]
 fn removal_leak_is_counted() {
     let alloc = Fallible::new();
 
