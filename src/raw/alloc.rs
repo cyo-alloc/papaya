@@ -256,12 +256,9 @@ impl<T> Table<T> {
             .checked_add(mem::size_of::<u8>().wrapping_mul(len)) // Metadata table.
             .and_then(|size| size.checked_add(mem::size_of::<AtomicPtr<T>>().checked_mul(len)?)); // Entry pointers.
 
-        let table = size
-            .ok_or(AllocError)
-            .and_then(|size| {
-                Layout::from_size_align(size, mem::align_of::<TableLayout<T>>())
-                    .map_err(|_| AllocError)
-            })?;
+        let table = size.ok_or(AllocError).and_then(|size| {
+            Layout::from_size_align(size, mem::align_of::<TableLayout<T>>()).map_err(|_| AllocError)
+        })?;
 
         // Reserve space for a copy of the allocator.
         table.extend(Layout::new::<A>()).map_err(|_| AllocError)

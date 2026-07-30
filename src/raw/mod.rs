@@ -744,12 +744,18 @@ where
         }
 
         // Safety: `should_remove` unconditionally returns `true`.
-        Ok(unsafe { self.remove_if(key, should_remove, guard)?.unwrap_unchecked() })
+        Ok(unsafe {
+            self.remove_if(key, should_remove, guard)?
+                .unwrap_unchecked()
+        })
     }
 
     /// Removes a key from the map, returning the entry for the key if the key was previously in the map
     /// and the provided closure returns `true`
     #[inline]
+    // The nested `Result` is deliberate: the outer one reports allocation
+    // failure, the inner one reports that the entry was not removed.
+    #[allow(clippy::type_complexity)]
     pub fn remove_if<'g, Q, F>(
         &self,
         key: &Q,
@@ -1063,11 +1069,7 @@ where
 
     /// Reserve capacity for `additional` more elements.
     #[inline]
-    pub fn reserve(
-        &self,
-        additional: usize,
-        guard: &impl VerifiedGuard,
-    ) -> Result<(), AllocError> {
+    pub fn reserve(&self, additional: usize, guard: &impl VerifiedGuard) -> Result<(), AllocError> {
         let mut table = self.root(guard);
 
         // The table has not yet been allocated, initialize it.
@@ -1450,8 +1452,7 @@ impl<K, V> LazyEntry<K, V> {
             LazyEntry::Uninit(key) => {
                 // Allocate the entry before taking ownership of the key, so that a
                 // failed allocation leaves the key in place rather than dropping it.
-                let entry =
-                    alloc::alloc_uninit_value::<Entry<K, MaybeUninit<V>>, A>(allocator)?;
+                let entry = alloc::alloc_uninit_value::<Entry<K, MaybeUninit<V>>, A>(allocator)?;
 
                 // Safety: We read the current key with `ptr::read` and immediately
                 // overwrite the state with `ptr::write`, so the key is never dropped
@@ -2503,6 +2504,7 @@ where
     // # Safety
     //
     // The new entry must be valid for reads.
+    #[allow(clippy::type_complexity)]
     unsafe fn insert_copy(
         &self,
         new_entry: Tagged<Entry<K, V>>,
@@ -2733,8 +2735,9 @@ where
             // is inaccessible from all tables.
             ResizeMode::Blocking => {
                 // Safety: Guaranteed by the caller.
-                let retired =
-                    unsafe { guard.defer_retire(entry.ptr, alloc::reclaim_value::<Entry<K, V>, A>) };
+                let retired = unsafe {
+                    guard.defer_retire(entry.ptr, alloc::reclaim_value::<Entry<K, V>, A>)
+                };
 
                 if retired.is_err() {
                     self.record_leak();

@@ -107,7 +107,7 @@ fn insert_overwrite_stress() {
 
     let entries = || {
         let mut entries = (0..(OPERATIONS))
-            .flat_map(|_| (0..ENTRIES))
+            .flat_map(|_| 0..ENTRIES)
             .collect::<Vec<_>>();
         let mut rng = rand::thread_rng();
         entries.shuffle(&mut rng);
@@ -136,7 +136,9 @@ fn insert_overwrite_stress() {
                         barrier.wait();
                         for i in entries {
                             let value = counters[i].fetch_add(1, Ordering::Relaxed);
-                            if let Some(&prev) = map.insert(i, value, &map.guard().unwrap()).unwrap() {
+                            if let Some(&prev) =
+                                map.insert(i, value, &map.guard().unwrap()).unwrap()
+                            {
                                 // Keep track of values we overwrite.
                                 seen[i].push(prev);
                             }
@@ -188,7 +190,7 @@ fn update_stress() {
 
     let entries = || {
         let mut entries = (0..(OPERATIONS))
-            .flat_map(|_| (0..ENTRIES))
+            .flat_map(|_| 0..ENTRIES)
             .collect::<Vec<_>>();
         let mut rng = rand::thread_rng();
         entries.shuffle(&mut rng);
@@ -307,7 +309,7 @@ fn update_or_insert_stress() {
     let threads = threads();
 
     let entries = (0..(threads * OPERATIONS))
-        .flat_map(|_| (0..ENTRIES))
+        .flat_map(|_| 0..ENTRIES)
         .collect::<Vec<_>>();
 
     let chunk = ENTRIES * OPERATIONS;
@@ -364,7 +366,7 @@ fn remove_update_or_insert_stress() {
 
     let entries = || {
         let mut entries = (0..(OPERATIONS))
-            .flat_map(|_| (0..ENTRIES))
+            .flat_map(|_| 0..ENTRIES)
             .collect::<Vec<_>>();
         let mut rng = rand::thread_rng();
         entries.shuffle(&mut rng);
@@ -397,7 +399,8 @@ fn remove_update_or_insert_stress() {
 
                         for i in entries {
                             if let Some(&value) = map.remove(&i, &guard).unwrap() {
-                                map.update_or_insert(i, |v| v + value, value, &guard).unwrap();
+                                map.update_or_insert(i, |v| v + value, value, &guard)
+                                    .unwrap();
                             }
                         }
                     });
@@ -445,7 +448,7 @@ fn conditional_remove_update_or_insert_stress() {
 
     let entries = || {
         let mut entries = (0..(OPERATIONS))
-            .flat_map(|_| (0..ENTRIES))
+            .flat_map(|_| 0..ENTRIES)
             .collect::<Vec<_>>();
         let mut rng = rand::thread_rng();
         entries.shuffle(&mut rng);
@@ -482,8 +485,11 @@ fn conditional_remove_update_or_insert_stress() {
                                 _ => Operation::Abort(()),
                             };
 
-                            if let Compute::Removed(_, &value) = map.compute(i, compute, &guard).unwrap() {
-                                map.update_or_insert(i, |v| v + value, value, &guard).unwrap();
+                            if let Compute::Removed(_, &value) =
+                                map.compute(i, compute, &guard).unwrap()
+                            {
+                                map.update_or_insert(i, |v| v + value, value, &guard)
+                                    .unwrap();
                             }
                         }
                     });
@@ -528,7 +534,7 @@ fn remove_if_update_or_insert_stress() {
 
     let entries = || {
         let mut entries = (0..(OPERATIONS))
-            .flat_map(|_| (0..ENTRIES))
+            .flat_map(|_| 0..ENTRIES)
             .collect::<Vec<_>>();
         let mut rng = rand::thread_rng();
         entries.shuffle(&mut rng);
@@ -563,7 +569,8 @@ fn remove_if_update_or_insert_stress() {
                             if let Ok(Some((_k, &value))) =
                                 map.remove_if(&i, |_k, v| v % 2 == 0, &guard).unwrap()
                             {
-                                map.update_or_insert(i, |v| v + value, value, &guard).unwrap();
+                                map.update_or_insert(i, |v| v + value, value, &guard)
+                                    .unwrap();
                             }
                         }
                     });
@@ -606,7 +613,7 @@ fn insert_remove_stress() {
 
     let entries = || {
         let mut entries = (0..(OPERATIONS))
-            .flat_map(|_| (0..ENTRIES))
+            .flat_map(|_| 0..ENTRIES)
             .collect::<Vec<_>>();
         let mut rng = rand::thread_rng();
         entries.shuffle(&mut rng);
@@ -800,7 +807,12 @@ fn insert_remove_chunk_stress() {
             });
 
             if !cfg!(papaya_stress) {
-                let got: Vec<_> = map.pin().unwrap().into_iter().map(|(&k, &v)| (k, v)).collect();
+                let got: Vec<_> = map
+                    .pin()
+                    .unwrap()
+                    .into_iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
                 assert_eq!(got, []);
             }
 
@@ -878,7 +890,13 @@ fn mixed_chunk_stress() {
 
             if !cfg!(papaya_stress) {
                 let v: Vec<_> = (0..ENTRIES * threads).map(|i| (i, i + 1)).collect();
-                let mut got: Vec<_> = map.pin().unwrap().iter().unwrap().map(|(&k, &v)| (k, v)).collect();
+                let mut got: Vec<_> = map
+                    .pin()
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
                 got.sort();
                 assert_eq!(v, got);
             }
@@ -909,7 +927,10 @@ fn mixed_entry_stress() {
                 for _ in 0..OPERATIONS {
                     assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
                     assert_eq!(map.pin().unwrap().get(&i), Some(&(i + 1)));
-                    assert_eq!(map.pin().unwrap().update(i, |i| i + 1).unwrap(), Some(&(i + 2)));
+                    assert_eq!(
+                        map.pin().unwrap().update(i, |i| i + 1).unwrap(),
+                        Some(&(i + 2))
+                    );
                     assert_eq!(map.pin().unwrap().remove(&i).unwrap(), Some(&(i + 2)));
                     assert_eq!(map.pin().unwrap().get(&i), None);
                     assert_eq!(map.pin().unwrap().update(i, |i| i + 1).unwrap(), None);
@@ -945,7 +966,13 @@ fn mixed_entry_stress() {
             });
 
             if !cfg!(papaya_stress) {
-                let got: Vec<_> = map.pin().unwrap().iter().unwrap().map(|(&k, &v)| (k, v)).collect();
+                let got: Vec<_> = map
+                    .pin()
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
                 assert_eq!(got, []);
             }
             assert_eq!(map.len(), 0);
@@ -1063,7 +1090,10 @@ fn retain_stress() {
             });
 
             assert_eq!(map.len(), ENTRIES * (threads - 1));
-            assert_eq!(map.pin().unwrap().iter().unwrap().count(), ENTRIES * (threads - 1));
+            assert_eq!(
+                map.pin().unwrap().iter().unwrap().count(),
+                ENTRIES * (threads - 1)
+            );
         }
     });
 }

@@ -14,7 +14,7 @@ exclude = ["assets/*"]
 
 [dependencies]
 equivalent = "1"
-seize = { git = "https://github.com/cyo-alloc/seize.git", rev = "ece8cbd5dda568004bbea35b0b322809acd582da" }
+seize = { git = "https://github.com/cyo-alloc/seize.git", rev = "3ef28ba7339f49cd04127de93a94c6eccfe16f86" }
 serde = { version = "1", optional = true }
 
 [dev-dependencies]
@@ -39,6 +39,7 @@ debug-assertions = true
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(papaya_stress)',
     'cfg(papaya_asan)',
+    'cfg(papaya_lsan)',
 ] }
 
 [[bench]]

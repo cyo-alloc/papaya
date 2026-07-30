@@ -326,7 +326,6 @@ impl<K, S> HashSet<K, S> {
     ) -> Result<HashSet<K, S>, AllocError> {
         HashSet::with_capacity_and_hasher_in(capacity, hash_builder, Global)
     }
-
 }
 
 impl<K, S, A> HashSet<K, S, A>
@@ -362,7 +361,6 @@ where
             )?,
         })
     }
-
 }
 
 impl<K, S, A> HashSet<K, S, A>

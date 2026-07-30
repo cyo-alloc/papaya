@@ -1000,11 +1000,7 @@ where
     /// assert_eq!(map.pin().unwrap().remove(&1).unwrap(), None);
     /// ```
     #[inline]
-    pub fn remove<'g, Q>(
-        &self,
-        key: &Q,
-        guard: &'g impl Guard,
-    ) -> Result<Option<&'g V>, AllocError>
+    pub fn remove<'g, Q>(&self, key: &Q, guard: &'g impl Guard) -> Result<Option<&'g V>, AllocError>
     where
         K: 'g,
         Q: Equivalent<K> + Hash + ?Sized,
@@ -1071,6 +1067,9 @@ where
     /// assert_eq!(map.pin().unwrap().remove_if(&1, |_, _| true).unwrap(), Ok(None));
     /// ```
     #[inline]
+    // The nested `Result` is deliberate: the outer one reports allocation
+    // failure, the inner one reports that the entry was not removed.
+    #[allow(clippy::type_complexity)]
     pub fn remove_if<'g, Q, F>(
         &self,
         key: &Q,

@@ -75,18 +75,36 @@ fn remove_if() {
     with_map::<usize, usize>(|map| {
         let map = map();
 
-        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, _v| true).unwrap(), Ok(None));
+        assert_eq!(
+            map.pin().unwrap().remove_if(&1, |_k, _v| true).unwrap(),
+            Ok(None)
+        );
 
         map.pin().unwrap().insert(1, 0).unwrap();
 
-        assert_eq!(map.pin().unwrap().remove_if(&0, |_k, _v| true).unwrap(), Ok(None));
-        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, _v| false).unwrap(), Err((&1, &0)));
-        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, v| *v == 1).unwrap(), Err((&1, &0)));
+        assert_eq!(
+            map.pin().unwrap().remove_if(&0, |_k, _v| true).unwrap(),
+            Ok(None)
+        );
+        assert_eq!(
+            map.pin().unwrap().remove_if(&1, |_k, _v| false).unwrap(),
+            Err((&1, &0))
+        );
+        assert_eq!(
+            map.pin().unwrap().remove_if(&1, |_k, v| *v == 1).unwrap(),
+            Err((&1, &0))
+        );
 
         assert_eq!(map.pin().unwrap().get(&1), Some(&0));
 
-        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, v| *v == 0).unwrap(), Ok(Some((&1, &0))));
-        assert_eq!(map.pin().unwrap().remove_if(&1, |_, _| true).unwrap(), Ok(None));
+        assert_eq!(
+            map.pin().unwrap().remove_if(&1, |_k, v| *v == 0).unwrap(),
+            Ok(Some((&1, &0)))
+        );
+        assert_eq!(
+            map.pin().unwrap().remove_if(&1, |_, _| true).unwrap(),
+            Ok(None)
+        );
     });
 }
 
@@ -219,7 +237,9 @@ fn update_or_insert_with() {
         let map = map();
         let guard = map.guard().unwrap();
 
-        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard).unwrap();
+        let result = map
+            .update_or_insert_with(42, |v| v + 1, || 0, &guard)
+            .unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
 
@@ -229,11 +249,15 @@ fn update_or_insert_with() {
             assert_eq!(e, &0);
         }
 
-        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard).unwrap();
+        let result = map
+            .update_or_insert_with(42, |v| v + 1, || 0, &guard)
+            .unwrap();
         assert_eq!(result, &1);
         assert_eq!(map.len(), 1);
 
-        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard).unwrap();
+        let result = map
+            .update_or_insert_with(42, |v| v + 1, || 0, &guard)
+            .unwrap();
         assert_eq!(result, &2);
         assert_eq!(map.len(), 1);
 
@@ -568,7 +592,8 @@ fn current_kv_dropped() {
 
     with_map::<Arc<usize>, Arc<usize>>(|map| {
         let map = map();
-        map.insert(dropped1.clone(), dropped2.clone(), &map.guard().unwrap()).unwrap();
+        map.insert(dropped1.clone(), dropped2.clone(), &map.guard().unwrap())
+            .unwrap();
         assert_eq!(Arc::strong_count(&dropped1), 2);
         assert_eq!(Arc::strong_count(&dropped2), 2);
 
@@ -719,7 +744,8 @@ fn extend() {
         (&map).extend(entries.clone().into_iter());
 
         let mut collected: Vec<(usize, usize)> = map
-            .iter(&guard).unwrap()
+            .iter(&guard)
+            .unwrap()
             .map(|(key, value)| (*key, *value))
             .collect();
         collected.sort_unstable();
@@ -796,7 +822,13 @@ fn iter() {
         }
 
         let v: Vec<_> = (0..len).map(|i| (i, i + 1)).collect();
-        let mut got: Vec<_> = map.pin().unwrap().iter().unwrap().map(|(&k, &v)| (k, v)).collect();
+        let mut got: Vec<_> = map
+            .pin()
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|(&k, &v)| (k, v))
+            .collect();
         got.sort();
         assert_eq!(v, got);
     });

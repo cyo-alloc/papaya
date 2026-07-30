@@ -52,7 +52,8 @@ fn map_uses_allocator() {
             let map: HashMap<usize, String, _, _> = HashMap::builder()
                 .allocator(Counting(stats.clone()))
                 .resize_mode(resize_mode)
-                .build().unwrap();
+                .build()
+                .unwrap();
 
             let map = map.pin().unwrap();
 
@@ -122,7 +123,8 @@ fn concurrent(resize_mode: ResizeMode) {
         let map: HashMap<usize, usize, _, _> = HashMap::builder()
             .allocator(Counting(stats.clone()))
             .resize_mode(resize_mode)
-            .build().unwrap();
+            .build()
+            .unwrap();
 
         std::thread::scope(|s| {
             for t in 0..4 {
@@ -242,6 +244,9 @@ fn allocation_failure_is_reported() {
 }
 
 #[test]
+// This test leaks by design, as the entries it removes cannot be reclaimed
+// once the allocator is off, so the leak sanitizer would flag it.
+#[cfg_attr(papaya_lsan, ignore = "leaks by design")]
 fn removal_leak_is_counted() {
     let alloc = Fallible::new();
 

@@ -89,14 +89,16 @@ fn stress_insert_thread(env: Arc<Environment>) {
             let val2 = env.val_dist2.sample(&mut rng);
             let res1 = if !env.table1.contains_key(&key, &guard1) {
                 env.table1
-                    .insert(key, val1, &guard1).unwrap()
+                    .insert(key, val1, &guard1)
+                    .unwrap()
                     .map_or(true, |_| false)
             } else {
                 false
             };
             let res2 = if !env.table2.contains_key(&key, &guard2) {
                 env.table2
-                    .insert(key, val2, &guard2).unwrap()
+                    .insert(key, val2, &guard2)
+                    .unwrap()
                     .map_or(true, |_| false)
             } else {
                 false
@@ -131,8 +133,16 @@ fn stress_delete_thread(env: Arc<Environment>) {
             .is_ok()
         {
             let key = env.keys[idx];
-            let res1 = env.table1.remove(&key, &guard1).unwrap().map_or(false, |_| true);
-            let res2 = env.table2.remove(&key, &guard2).unwrap().map_or(false, |_| true);
+            let res1 = env
+                .table1
+                .remove(&key, &guard1)
+                .unwrap()
+                .map_or(false, |_| true);
+            let res2 = env
+                .table2
+                .remove(&key, &guard2)
+                .unwrap()
+                .map_or(false, |_| true);
             let mut in_table = env.in_table.lock().unwrap();
             assert_eq!(res1, (*in_table)[idx]);
             assert_eq!(res2, (*in_table)[idx]);
@@ -183,8 +193,14 @@ fn stress_find_thread(env: Arc<Environment>) {
 #[cfg(not(papaya_stress))]
 fn stress_test_blocking() {
     let mut root = Environment::new();
-    root.table1 = HashMap::builder().resize_mode(ResizeMode::Blocking).build().unwrap();
-    root.table2 = HashMap::builder().resize_mode(ResizeMode::Blocking).build().unwrap();
+    root.table1 = HashMap::builder()
+        .resize_mode(ResizeMode::Blocking)
+        .build()
+        .unwrap();
+    root.table2 = HashMap::builder()
+        .resize_mode(ResizeMode::Blocking)
+        .build()
+        .unwrap();
     run(Arc::new(root));
 }
 
@@ -194,10 +210,12 @@ fn stress_test_incremental() {
     let mut root = Environment::new();
     root.table1 = HashMap::builder()
         .resize_mode(ResizeMode::Incremental(1024))
-        .build().unwrap();
+        .build()
+        .unwrap();
     root.table2 = HashMap::builder()
         .resize_mode(ResizeMode::Incremental(1024))
-        .build().unwrap();
+        .build()
+        .unwrap();
     run(Arc::new(root));
 }
 
@@ -207,10 +225,12 @@ fn stress_test_incremental_slow() {
     let mut root = Environment::new();
     root.table1 = HashMap::builder()
         .resize_mode(ResizeMode::Incremental(1))
-        .build().unwrap();
+        .build()
+        .unwrap();
     root.table2 = HashMap::builder()
         .resize_mode(ResizeMode::Incremental(1))
-        .build().unwrap();
+        .build()
+        .unwrap();
     run(Arc::new(root));
 }
 
