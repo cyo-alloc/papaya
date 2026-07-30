@@ -5,18 +5,23 @@ use std::fmt::{self, Formatter};
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
+use crate::alloc::Allocator;
 use crate::{Guard, HashMap, HashMapRef, HashSet, HashSetRef};
 
-struct MapVisitor<K, V, S> {
-    _marker: PhantomData<HashMap<K, V, S>>,
+struct MapVisitor<K, V, S, A>
+where
+    A: Allocator + Clone,
+{
+    _marker: PhantomData<HashMap<K, V, S, A>>,
 }
 
-impl<K, V, S, G> Serialize for HashMapRef<'_, K, V, S, G>
+impl<K, V, S, A, G> Serialize for HashMapRef<'_, K, V, S, A, G>
 where
     K: Serialize + Hash + Eq,
     V: Serialize,
     G: Guard,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     fn serialize<Sr>(&self, serializer: Sr) -> Result<Sr::Ok, Sr::Error>
     where
@@ -26,25 +31,29 @@ where
     }
 }
 
-impl<K, V, S> Serialize for HashMap<K, V, S>
+impl<K, V, S, A> Serialize for HashMap<K, V, S, A>
 where
     K: Serialize + Hash + Eq,
     V: Serialize,
     S: BuildHasher,
+    A: Allocator + Clone + Send + Sync + 'static,
 {
     fn serialize<Sr>(&self, serializer: Sr) -> Result<Sr::Ok, Sr::Error>
     where
         Sr: Serializer,
     {
-        self.pin().serialize(serializer)
+        self.pin()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 
-impl<'de, K, V, S> Deserialize<'de> for HashMap<K, V, S>
+impl<'de, K, V, S, A> Deserialize<'de> for HashMap<K, V, S, A>
 where
     K: Deserialize<'de> + Hash + Eq,
     V: Deserialize<'de>,
     S: Default + BuildHasher,
+    A: Allocator + Clone + Default + Send + Sync + 'static,
 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -54,7 +63,10 @@ where
     }
 }
 
-impl<K, V, S> MapVisitor<K, V, S> {
+impl<K, V, S, A> MapVisitor<K, V, S, A>
+where
+    A: Allocator + Clone,
+{
     pub(crate) fn new() -> Self {
         Self {
             _marker: PhantomData,
@@ -62,13 +74,14 @@ impl<K, V, S> MapVisitor<K, V, S> {
     }
 }
 
-impl<'de, K, V, S> Visitor<'de> for MapVisitor<K, V, S>
+impl<'de, K, V, S, A> Visitor<'de> for MapVisitor<K, V, S, A>
 where
     K: Deserialize<'de> + Hash + Eq,
     V: Deserialize<'de>,
     S: Default + BuildHasher,
+    A: Allocator + Clone + Default + Send + Sync + 'static,
 {
-    type Value = HashMap<K, V, S>;
+    type Value = HashMap<K, V, S, A>;
 
     fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "a map")
@@ -79,14 +92,17 @@ where
         M: MapAccess<'de>,
     {
         let values = match access.size_hint() {
-            Some(size) => HashMap::with_capacity_and_hasher(size, S::default()),
-            None => HashMap::default(),
-        };
+            Some(size) => HashMap::with_capacity_and_hasher_in(size, S::default(), A::default()),
+            None => HashMap::with_hasher_in(S::default(), A::default()),
+        }
+        .map_err(serde::de::Error::custom)?;
 
         {
-            let values = values.pin();
+            let values = values.pin().map_err(serde::de::Error::custom)?;
             while let Some((key, value)) = access.next_entry()? {
-                values.insert(key, value);
+                values
+                    .insert(key, value)
+                    .map_err(serde::de::Error::custom)?;
             }
         }
 
@@ -94,15 +110,19 @@ where
     }
 }
 
-struct SetVisitor<K, S> {
-    _marker: PhantomData<HashSet<K, S>>,
+struct SetVisitor<K, S, A>
+where
+    A: Allocator + Clone,
+{
+    _marker: PhantomData<HashSet<K, S, A>>,
 }
 
-impl<K, S, G> Serialize for HashSetRef<'_, K, S, G>
+impl<K, S, A, G> Serialize for HashSetRef<'_, K, S, A, G>
 where
     K: Serialize + Hash + Eq,
     G: Guard,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     fn serialize<Sr>(&self, serializer: Sr) -> Result<Sr::Ok, Sr::Error>
     where
@@ -112,23 +132,27 @@ where
     }
 }
 
-impl<K, S> Serialize for HashSet<K, S>
+impl<K, S, A> Serialize for HashSet<K, S, A>
 where
     K: Serialize + Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone + Send + Sync + 'static,
 {
     fn serialize<Sr>(&self, serializer: Sr) -> Result<Sr::Ok, Sr::Error>
     where
         Sr: Serializer,
     {
-        self.pin().serialize(serializer)
+        self.pin()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 }
 
-impl<'de, K, S> Deserialize<'de> for HashSet<K, S>
+impl<'de, K, S, A> Deserialize<'de> for HashSet<K, S, A>
 where
     K: Deserialize<'de> + Hash + Eq,
     S: Default + BuildHasher,
+    A: Allocator + Clone + Default + Send + Sync + 'static,
 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -138,7 +162,10 @@ where
     }
 }
 
-impl<K, S> SetVisitor<K, S> {
+impl<K, S, A> SetVisitor<K, S, A>
+where
+    A: Allocator + Clone,
+{
     pub(crate) fn new() -> Self {
         Self {
             _marker: PhantomData,
@@ -146,12 +173,13 @@ impl<K, S> SetVisitor<K, S> {
     }
 }
 
-impl<'de, K, S> Visitor<'de> for SetVisitor<K, S>
+impl<'de, K, S, A> Visitor<'de> for SetVisitor<K, S, A>
 where
     K: Deserialize<'de> + Hash + Eq,
     S: Default + BuildHasher,
+    A: Allocator + Clone + Default + Send + Sync + 'static,
 {
-    type Value = HashSet<K, S>;
+    type Value = HashSet<K, S, A>;
 
     fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "a set")
@@ -162,14 +190,15 @@ where
         M: SeqAccess<'de>,
     {
         let values = match access.size_hint() {
-            Some(size) => HashSet::with_capacity_and_hasher(size, S::default()),
-            None => HashSet::default(),
-        };
+            Some(size) => HashSet::with_capacity_and_hasher_in(size, S::default(), A::default()),
+            None => HashSet::with_hasher_in(S::default(), A::default()),
+        }
+        .map_err(serde::de::Error::custom)?;
 
         {
-            let values = values.pin();
+            let values = values.pin().map_err(serde::de::Error::custom)?;
             while let Some(key) = access.next_element()? {
-                values.insert(key);
+                values.insert(key).map_err(serde::de::Error::custom)?;
             }
         }
 
@@ -184,14 +213,14 @@ mod test {
 
     #[test]
     fn test_map() {
-        let map: HashMap<u8, u8> = HashMap::new();
-        let guard = map.guard();
+        let map: HashMap<u8, u8> = HashMap::new().unwrap();
+        let guard = map.guard().unwrap();
 
-        map.insert(0, 4, &guard);
-        map.insert(1, 3, &guard);
-        map.insert(2, 2, &guard);
-        map.insert(3, 1, &guard);
-        map.insert(4, 0, &guard);
+        map.insert(0, 4, &guard).unwrap();
+        map.insert(1, 3, &guard).unwrap();
+        map.insert(2, 2, &guard).unwrap();
+        map.insert(3, 1, &guard).unwrap();
+        map.insert(4, 0, &guard).unwrap();
 
         let serialized = serde_json::to_string(&map).unwrap();
         let deserialized = serde_json::from_str(&serialized).unwrap();
@@ -201,14 +230,14 @@ mod test {
 
     #[test]
     fn test_set() {
-        let map: HashSet<u8> = HashSet::new();
-        let guard = map.guard();
+        let map: HashSet<u8> = HashSet::new().unwrap();
+        let guard = map.guard().unwrap();
 
-        map.insert(0, &guard);
-        map.insert(1, &guard);
-        map.insert(2, &guard);
-        map.insert(3, &guard);
-        map.insert(4, &guard);
+        map.insert(0, &guard).unwrap();
+        map.insert(1, &guard).unwrap();
+        map.insert(2, &guard).unwrap();
+        map.insert(3, &guard).unwrap();
+        map.insert(4, &guard).unwrap();
 
         let serialized = serde_json::to_string(&map).unwrap();
         let deserialized = serde_json::from_str(&serialized).unwrap();

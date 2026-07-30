@@ -29,16 +29,17 @@ fn compare(c: &mut Criterion) {
 
     group.bench_function("papaya", |b| {
         let m = papaya::HashMap::<usize, usize>::builder()
-            .collector(seize::Collector::new())
-            .build();
+            .collector(seize::Collector::new().unwrap())
+            .build()
+            .unwrap();
 
         for i in RandomKeys::new().take(SIZE) {
-            m.pin().insert(i, i);
+            m.pin().unwrap().insert(i, i).unwrap();
         }
 
         b.iter(|| {
             for i in RandomKeys::new().take(SIZE) {
-                black_box(assert_eq!(m.pin().get(&i), Some(&i)));
+                black_box(assert_eq!(m.pin().unwrap().get(&i), Some(&i)));
             }
         });
     });

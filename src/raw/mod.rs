@@ -15,6 +15,7 @@ use self::probe::Probe;
 #[allow(unused_imports)] // Contains polyfills for APIs that stabilized after MSRV.
 use self::utils::{untagged, AtomicPtrFetchOps, Counter, Parker, StrictProvenance, Tagged};
 
+use crate::alloc::{AllocError, Allocator};
 use crate::map::{Compute, Operation, ResizeMode};
 use crate::Equivalent;
 
@@ -22,7 +23,7 @@ use seize::{Collector, LocalGuard, OwnedGuard};
 use utils::{MapGuard, Stack, VerifiedGuard};
 
 /// A lock-free hash-table.
-pub struct HashMap<K, V, S> {
+pub struct HashMap<K, V, S, A: Allocator + Clone> {
     /// A pointer to the root table.
     table: AtomicPtr<RawTable<Entry<K, V>>>,
 
@@ -42,6 +43,13 @@ pub struct HashMap<K, V, S> {
 
     /// Hasher for keys.
     pub hasher: S,
+
+    /// The allocator used for all allocations made by this map.
+    pub allocator: A,
+
+    /// The number of entries that were removed from the map but could not be
+    /// reclaimed due to allocation failure.
+    pub leaked: AtomicUsize,
 }
 
 /// Resize state for the hash-table.
@@ -58,6 +66,14 @@ pub struct State<T> {
     /// The number of entries that have been claimed by copiers,
     /// but not necessarily copied.
     pub claim: AtomicUsize,
+
+    /// The number of claimed entries that could not be copied because the copy
+    /// required an allocation that failed.
+    ///
+    /// A non-zero value means this resize can never complete, as the entries were
+    /// already claimed. The map remains correct and usable, but operations that
+    /// require a completed resize return an error instead of blocking forever.
+    pub abandoned: AtomicUsize,
 
     /// The status of the resize.
     pub status: AtomicU8,
@@ -76,6 +92,7 @@ impl<T> Default for State<T> {
             allocating: Mutex::new(()),
             copied: AtomicUsize::new(0),
             claim: AtomicUsize::new(0),
+            abandoned: AtomicUsize::new(0),
             status: AtomicU8::new(State::PENDING),
             parker: Parker::default(),
             deferred: Stack::new(),
@@ -213,7 +230,10 @@ enum InsertStatus<K, V> {
     Found(EntryStatus<K, V>),
 }
 
-impl<K, V, S> HashMap<K, V, S> {
+impl<K, V, S, A> HashMap<K, V, S, A>
+where
+    A: Allocator + Clone,
+{
     /// Creates new hash-table with the given options.
     #[inline]
     pub fn new(
@@ -221,45 +241,74 @@ impl<K, V, S> HashMap<K, V, S> {
         hasher: S,
         collector: Collector,
         resize: ResizeMode,
-    ) -> HashMap<K, V, S> {
+        allocator: A,
+    ) -> Result<HashMap<K, V, S, A>, AllocError> {
+        let count = Counter::new_in(&allocator)?;
+
         // The table is lazily allocated.
         if capacity == 0 {
-            return HashMap {
+            return Ok(HashMap {
                 collector,
                 resize,
                 hasher,
+                count,
+                allocator,
                 initial_capacity: 1,
                 table: AtomicPtr::new(ptr::null_mut()),
-                count: Counter::default(),
-            };
+                leaked: AtomicUsize::new(0),
+            });
         }
 
         let capacity = probe::entries_for(capacity);
 
         // Initialize the table and mark it as the root.
-        let mut table = Table::alloc(capacity);
+        let mut count = count;
+        let mut table = match Table::alloc(capacity, &allocator) {
+            Ok(table) => table,
+            Err(err) => {
+                // Safety: The counter was just allocated in this allocator and never shared.
+                unsafe { count.dealloc(&allocator) };
+                return Err(err);
+            }
+        };
         *table.state_mut().status.get_mut() = State::PROMOTED;
 
-        HashMap {
+        Ok(HashMap {
             hasher,
             resize,
             collector,
+            count,
+            allocator,
             initial_capacity: capacity,
             table: AtomicPtr::new(table.raw),
-            count: Counter::default(),
-        }
+            leaked: AtomicUsize::new(0),
+        })
     }
 
     /// Returns a guard for this collector
-    pub fn guard(&self) -> MapGuard<LocalGuard<'_>> {
+    pub fn guard(&self) -> Result<MapGuard<LocalGuard<'_>>, AllocError> {
         // Safety: Created the guard from our collector.
-        unsafe { MapGuard::new(self.collector().enter()) }
+        Ok(unsafe { MapGuard::new(self.collector().enter()?) })
     }
 
     /// Returns an owned guard for this collector
-    pub fn owned_guard(&self) -> MapGuard<OwnedGuard<'_>> {
+    pub fn owned_guard(&self) -> Result<MapGuard<OwnedGuard<'_>>, AllocError> {
         // Safety: Created the guard from our collector.
-        unsafe { MapGuard::new(self.collector().enter_owned()) }
+        Ok(unsafe { MapGuard::new(self.collector().enter_owned()?) })
+    }
+
+    /// Returns the number of entries that were removed from the map but could not
+    /// be reclaimed due to allocation failure.
+    #[inline]
+    pub fn leaked(&self) -> usize {
+        self.leaked.load(Ordering::Relaxed)
+    }
+
+    /// Records that an entry was leaked because it could not be retired.
+    #[inline]
+    #[cold]
+    fn record_leak(&self) {
+        self.leaked.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Verify a guard is valid to use with this map.
@@ -307,10 +356,11 @@ impl<K, V, S> HashMap<K, V, S> {
     }
 }
 
-impl<K, V, S> HashMap<K, V, S>
+impl<K, V, S, A> HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     /// Returns a reference to the entry corresponding to the key.
     #[inline]
@@ -405,9 +455,9 @@ where
         value: V,
         replace: bool,
         guard: &'g impl VerifiedGuard,
-    ) -> InsertResult<'g, V> {
+    ) -> Result<InsertResult<'g, V>, AllocError> {
         // Perform the insert.
-        let raw_result = self.insert_inner(key, value, replace, guard);
+        let raw_result = self.insert_inner(key, value, replace, guard)?;
 
         let result = match raw_result {
             // Updated an entry.
@@ -426,8 +476,8 @@ where
                 current,
                 not_inserted,
             } => {
-                // Safety: We allocated this box above and it was not inserted into the table.
-                let not_inserted = unsafe { Box::from_raw(not_inserted) };
+                // Safety: We allocated this entry above and it was not inserted into the table.
+                let not_inserted = unsafe { alloc::take_value::<Entry<K, V>, A>(not_inserted) };
 
                 InsertResult::Error {
                     current,
@@ -436,7 +486,7 @@ where
             }
         };
 
-        result
+        Ok(result)
     }
 
     /// Inserts an entry into the map.
@@ -447,9 +497,9 @@ where
         value: V,
         should_replace: bool,
         guard: &'g impl VerifiedGuard,
-    ) -> RawInsertResult<'g, K, V> {
+    ) -> Result<RawInsertResult<'g, K, V>, AllocError> {
         // Allocate the entry to be inserted.
-        let new_entry = untagged(Box::into_raw(Box::new(Entry { key, value })));
+        let new_entry = untagged(alloc::alloc_value(Entry { key, value }, &self.allocator)?);
 
         // Safety: We just allocated the entry above.
         let new_ref = unsafe { &(*new_entry.ptr) };
@@ -459,7 +509,14 @@ where
 
         // Allocate the table if it has not been initialized yet.
         if table.raw.is_null() {
-            table = self.init(None);
+            table = match self.init(None) {
+                Ok(table) => table,
+                Err(err) => {
+                    // Safety: We allocated the entry above and never shared it.
+                    unsafe { alloc::drop_value::<Entry<K, V>, A>(new_entry.ptr) };
+                    return Err(err);
+                }
+            };
         }
 
         let (h1, h2) = self.hash(&new_ref.key);
@@ -488,7 +545,9 @@ where
                     // `new_entry` was allocated above and never shared.
                     match unsafe { self.insert_at(probe.i, h2, new_entry.raw, table, guard) } {
                         // Successfully inserted.
-                        InsertStatus::Inserted => return RawInsertResult::Inserted(&new_ref.value),
+                        InsertStatus::Inserted => {
+                            return Ok(RawInsertResult::Inserted(&new_ref.value))
+                        }
 
                         // Lost to a concurrent insert.
                         //
@@ -545,10 +604,10 @@ where
 
                 // Return an error for calls to `try_insert`.
                 if !should_replace {
-                    return RawInsertResult::Error {
+                    return Ok(RawInsertResult::Error {
                         current: &entry_ref.value,
                         not_inserted: new_entry.ptr,
-                    };
+                    });
                 }
 
                 // Try to update the value.
@@ -562,7 +621,7 @@ where
                         // Safety: `entry` is a valid non-null entry that we found in the map
                         // before replacing it.
                         let value = unsafe { &(*entry.ptr).value };
-                        return RawInsertResult::Replaced(value);
+                        return Ok(RawInsertResult::Replaced(value));
                     }
 
                     // The entry is being copied.
@@ -579,7 +638,15 @@ where
             };
 
             // Prepare to retry in the next table.
-            table = self.prepare_retry_insert(copying, &mut help_copy, table, guard);
+            table = match self.prepare_retry_insert(copying, &mut help_copy, table, guard) {
+                Ok(table) => table,
+                Err(err) => {
+                    // Safety: We allocated the entry above and it was never inserted
+                    // into the map.
+                    unsafe { alloc::drop_value::<Entry<K, V>, A>(new_entry.ptr) };
+                    return Err(err);
+                }
+            };
         }
     }
 
@@ -625,19 +692,19 @@ where
         help_copy: &mut bool,
         table: Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) -> Table<Entry<K, V>> {
+    ) -> Result<Table<Entry<K, V>>, AllocError> {
         // If went over the probe limit or found a copied entry, trigger a resize.
-        let mut next_table = self.get_or_alloc_next(None, table);
+        let mut next_table = self.get_or_alloc_next(None, table)?;
 
         let next_table = match self.resize {
             // In blocking mode we must complete the resize before proceeding.
-            ResizeMode::Blocking => self.help_copy(true, &table, guard),
+            ResizeMode::Blocking => self.help_copy(true, &table, guard)?,
 
             // In incremental mode we can perform more granular blocking.
             ResizeMode::Incremental(_) => {
                 // Help out with the copy.
                 if *help_copy {
-                    next_table = self.help_copy(false, &table, guard);
+                    next_table = self.help_copy(false, &table, guard)?;
                 }
 
                 // The entry we want to update is being copied.
@@ -658,12 +725,16 @@ where
         *help_copy = false;
 
         // Continue in the new table.
-        next_table
+        Ok(next_table)
     }
 
     /// Removes a key from the map, returning the entry for the key if the key was previously in the map.
     #[inline]
-    pub fn remove<'g, Q>(&self, key: &Q, guard: &'g impl VerifiedGuard) -> Option<(&'g K, &'g V)>
+    pub fn remove<'g, Q>(
+        &self,
+        key: &Q,
+        guard: &'g impl VerifiedGuard,
+    ) -> Result<Option<(&'g K, &'g V)>, AllocError>
     where
         Q: Equivalent<K> + Hash + ?Sized,
     {
@@ -673,7 +744,7 @@ where
         }
 
         // Safety: `should_remove` unconditionally returns `true`.
-        unsafe { self.remove_if(key, should_remove, guard).unwrap_unchecked() }
+        Ok(unsafe { self.remove_if(key, should_remove, guard)?.unwrap_unchecked() })
     }
 
     /// Removes a key from the map, returning the entry for the key if the key was previously in the map
@@ -684,7 +755,7 @@ where
         key: &Q,
         mut should_remove: F,
         guard: &'g impl VerifiedGuard,
-    ) -> Result<Option<(&'g K, &'g V)>, (&'g K, &'g V)>
+    ) -> Result<Result<Option<(&'g K, &'g V)>, (&'g K, &'g V)>, AllocError>
     where
         Q: Equivalent<K> + Hash + ?Sized,
         F: FnMut(&K, &V) -> bool,
@@ -694,7 +765,7 @@ where
 
         // The table has not been initialized yet.
         if table.raw.is_null() {
-            return Ok(None);
+            return Ok(Ok(None));
         }
 
         let (h1, h2) = self.hash(key);
@@ -718,7 +789,7 @@ where
                 // The key is not in the table.
                 // It also cannot be in the next table because we have not went over the probe limit.
                 if meta == meta::EMPTY {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
 
                 // Check for a potential match.
@@ -762,7 +833,7 @@ where
 
                     // Ensure that the entry should be removed.
                     if !should_remove(&entry_ref.key, &entry_ref.value) {
-                        return Err((&entry_ref.key, &entry_ref.value));
+                        return Ok(Err((&entry_ref.key, &entry_ref.value)));
                     }
 
                     // Safety:
@@ -791,7 +862,7 @@ where
                             self.count.get(guard).fetch_sub(1, Ordering::Relaxed);
 
                             // Note that `entry_ref` here is the entry that we just replaced.
-                            return Ok(Some((&entry_ref.key, &entry_ref.value)));
+                            return Ok(Ok(Some((&entry_ref.key, &entry_ref.value))));
                         }
 
                         // The entry is being copied to the new table, we have to complete the copy
@@ -801,7 +872,7 @@ where
                         // The entry was deleted.
                         //
                         // We know that at some point during our execution the key was not in the map.
-                        UpdateStatus::Found(EntryStatus::Null) => return Ok(None),
+                        UpdateStatus::Found(EntryStatus::Null) => return Ok(Ok(None)),
 
                         // Lost to a concurrent update, retry.
                         UpdateStatus::Found(EntryStatus::Value(found)) => entry = found,
@@ -810,11 +881,11 @@ where
             };
 
             // Prepare to retry in the next table.
-            table = match self.prepare_retry(copying, &mut help_copy, table, guard) {
+            table = match self.prepare_retry(copying, &mut help_copy, table, guard)? {
                 Some(table) => table,
 
                 // The search was exhausted.
-                None => return Ok(None),
+                None => return Ok(Ok(None)),
             }
         }
     }
@@ -829,25 +900,28 @@ where
         help_copy: &mut bool,
         table: Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) -> Option<Table<Entry<K, V>>> {
+    ) -> Result<Option<Table<Entry<K, V>>>, AllocError> {
         let next_table = match self.resize {
             ResizeMode::Blocking => match copying {
                 // The entry we want to perform the operation on is being copied.
                 //
                 // In blocking mode we must complete the resize before proceeding.
-                Some(_) => self.help_copy(true, &table, guard),
+                Some(_) => self.help_copy(true, &table, guard)?,
 
                 // If we went over the probe limit, the key is not in the map.
-                None => return None,
+                None => return Ok(None),
             },
 
             ResizeMode::Incremental(_) => {
                 // In incremental resize mode, we always have to check the next table.
-                let next_table = table.next_table()?;
+                let next_table = match table.next_table() {
+                    Some(next_table) => next_table,
+                    None => return Ok(None),
+                };
 
                 // Help out with the copy.
                 if *help_copy {
-                    self.help_copy(false, &table, guard);
+                    self.help_copy(false, &table, guard)?;
                 }
 
                 if let Some(i) = copying {
@@ -867,7 +941,7 @@ where
         *help_copy = false;
 
         // Continue in the new table.
-        Some(next_table)
+        Ok(Some(next_table))
     }
 
     /// Attempts to insert an entry at the given index.
@@ -989,12 +1063,16 @@ where
 
     /// Reserve capacity for `additional` more elements.
     #[inline]
-    pub fn reserve(&self, additional: usize, guard: &impl VerifiedGuard) {
+    pub fn reserve(
+        &self,
+        additional: usize,
+        guard: &impl VerifiedGuard,
+    ) -> Result<(), AllocError> {
         let mut table = self.root(guard);
 
         // The table has not yet been allocated, initialize it.
         if table.raw.is_null() {
-            table = self.init(Some(probe::entries_for(additional)));
+            table = self.init(Some(probe::entries_for(additional)))?;
         }
 
         loop {
@@ -1002,33 +1080,33 @@ where
 
             // We have enough capacity.
             if table.len() >= capacity {
-                return;
+                return Ok(());
             }
 
             // Race to allocate the new table.
-            self.get_or_alloc_next(Some(capacity), table);
+            self.get_or_alloc_next(Some(capacity), table)?;
 
             // Force the copy to complete.
             //
             // Note that this is not strictly necessary for a `reserve` operation.
-            table = self.help_copy(true, &table, guard);
+            table = self.help_copy(true, &table, guard)?;
         }
     }
 
     /// Remove all entries from this table.
     #[inline]
-    pub fn clear(&self, guard: &impl VerifiedGuard) {
+    pub fn clear(&self, guard: &impl VerifiedGuard) -> Result<(), AllocError> {
         // Load the root table.
         let mut table = self.root(guard);
 
         // The table has not been initialized yet.
         if table.raw.is_null() {
-            return;
+            return Ok(());
         }
 
         loop {
             // Get a clean copy of the table to delete from.
-            table = self.linearize(table, guard);
+            table = self.linearize(table, guard)?;
 
             // Note that this method is not implemented in terms of `retain(|_, _| true)` to avoid
             // loading entry metadata, as there is no need to provide consistency with `get`.
@@ -1099,13 +1177,15 @@ where
             // A resize prevented us from deleting all the entries in this table.
             //
             // Complete the resize and retry in the new table.
-            table = self.help_copy(true, &table, guard);
+            table = self.help_copy(true, &table, guard)?;
         }
+
+        Ok(())
     }
 
     /// Retains only the elements specified by the predicate.
     #[inline]
-    pub fn retain<F>(&self, mut f: F, guard: &impl VerifiedGuard)
+    pub fn retain<F>(&self, mut f: F, guard: &impl VerifiedGuard) -> Result<(), AllocError>
     where
         F: FnMut(&K, &V) -> bool,
     {
@@ -1114,12 +1194,12 @@ where
 
         // The table has not been initialized yet.
         if table.raw.is_null() {
-            return;
+            return Ok(());
         }
 
         loop {
             // Get a clean copy of the table to delete from.
-            table = self.linearize(table, guard);
+            table = self.linearize(table, guard)?;
 
             let mut copying = false;
             'probe: for i in 0..table.len() {
@@ -1208,13 +1288,15 @@ where
             // A resize prevented us from deleting all the entries in this table.
             //
             // Complete the resize and retry in the new table.
-            table = self.help_copy(true, &table, guard);
+            table = self.help_copy(true, &table, guard)?;
         }
+
+        Ok(())
     }
 
     /// Returns an iterator over the keys and values of this table.
     #[inline]
-    pub fn iter<'g, G>(&self, guard: &'g G) -> Iter<'g, K, V, G>
+    pub fn iter<'g, G>(&self, guard: &'g G) -> Result<Iter<'g, K, V, G>, AllocError>
     where
         G: VerifiedGuard,
     {
@@ -1223,17 +1305,17 @@ where
 
         // The table has not been initialized yet, return a dummy iterator.
         if root.raw.is_null() {
-            return Iter {
+            return Ok(Iter {
                 i: 0,
                 guard,
                 table: root,
-            };
+            });
         }
 
         // Get a clean copy of the table to iterate over.
-        let table = self.linearize(root, guard);
+        let table = self.linearize(root, guard)?;
 
-        Iter { i: 0, guard, table }
+        Ok(Iter { i: 0, guard, table })
     }
 
     /// Returns the h1 and h2 hash for the given key.
@@ -1359,35 +1441,39 @@ impl<K, V> LazyEntry<K, V> {
     /// Initializes the entry if it has not already been initialized, returning the pointer
     /// to the entry allocation.
     #[inline]
-    fn init(&mut self) -> *mut Entry<K, MaybeUninit<V>> {
+    fn init<A>(&mut self, allocator: &A) -> Result<*mut Entry<K, MaybeUninit<V>>, AllocError>
+    where
+        A: Allocator + Clone,
+    {
         match self {
-            LazyEntry::Init(entry) => *entry,
+            LazyEntry::Init(entry) => Ok(*entry),
             LazyEntry::Uninit(key) => {
-                // Safety: we read the current key with `ptr::read` and overwrite the
-                // state with `ptr::write`. We also make sure to abort if the allocator
-                // panics, ensuring the current value is not dropped twice.
+                // Allocate the entry before taking ownership of the key, so that a
+                // failed allocation leaves the key in place rather than dropping it.
+                let entry =
+                    alloc::alloc_uninit_value::<Entry<K, MaybeUninit<V>>, A>(allocator)?;
+
+                // Safety: We read the current key with `ptr::read` and immediately
+                // overwrite the state with `ptr::write`, so the key is never dropped
+                // twice. Note that nothing between the two can panic.
                 unsafe {
                     let key = ptr::read(key);
-                    let entry = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                        Box::into_raw(Box::new(Entry {
-                            value: MaybeUninit::uninit(),
-                            key,
-                        }))
-                    }))
-                    .unwrap_or_else(|_| std::process::abort());
+                    ptr::addr_of_mut!((*entry).key).write(key);
                     ptr::write(self, LazyEntry::Init(entry));
-                    entry
                 }
+
+                Ok(entry)
             }
         }
     }
 }
 
 /// RMW operations.
-impl<K, V, S> HashMap<K, V, S>
+impl<K, V, S, A> HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     /// Tries to insert a key and value computed from a closure into the map,
     /// and returns a reference to the value that was inserted.
@@ -1397,7 +1483,7 @@ where
         key: K,
         f: F,
         guard: &'g impl VerifiedGuard,
-    ) -> Result<&'g V, &'g V>
+    ) -> Result<Result<&'g V, &'g V>, AllocError>
     where
         F: FnOnce() -> V,
         K: 'g,
@@ -1414,12 +1500,12 @@ where
             None => Operation::Insert((f.take().unwrap())()),
         };
 
-        match self.compute(key, compute, guard) {
+        match self.compute(key, compute, guard)? {
             // Failed to insert, return the existing value.
-            Compute::Aborted(current) => Err(current),
+            Compute::Aborted(current) => Ok(Err(current)),
 
             // Successfully inserted.
-            Compute::Inserted(_, value) => Ok(value),
+            Compute::Inserted(_, value) => Ok(Ok(value)),
 
             _ => unreachable!(),
         }
@@ -1428,14 +1514,19 @@ where
     /// Returns a reference to the value corresponding to the key, or inserts a default value
     /// computed from a closure.
     #[inline]
-    pub fn get_or_insert_with<'g, F>(&self, key: K, f: F, guard: &'g impl VerifiedGuard) -> &'g V
+    pub fn get_or_insert_with<'g, F>(
+        &self,
+        key: K,
+        f: F,
+        guard: &'g impl VerifiedGuard,
+    ) -> Result<&'g V, AllocError>
     where
         F: FnOnce() -> V,
         K: 'g,
     {
-        match self.try_insert_with(key, f, guard) {
-            Ok(value) => value,
-            Err(value) => value,
+        match self.try_insert_with(key, f, guard)? {
+            Ok(value) => Ok(value),
+            Err(value) => Ok(value),
         }
     }
 
@@ -1446,7 +1537,7 @@ where
         key: K,
         mut update: F,
         guard: &'g impl VerifiedGuard,
-    ) -> Option<&'g V>
+    ) -> Result<Option<&'g V>, AllocError>
     where
         F: FnMut(&V) -> V,
         K: 'g,
@@ -1458,14 +1549,14 @@ where
             Some((_, value)) => Operation::Insert(update(value)),
         };
 
-        match self.compute(key, compute, guard) {
+        match self.compute(key, compute, guard)? {
             // Return the updated value.
             Compute::Updated {
                 new: (_, value), ..
-            } => Some(value),
+            } => Ok(Some(value)),
 
             // There was nothing to update.
-            Compute::Aborted(_) => None,
+            Compute::Aborted(_) => Ok(None),
 
             _ => unreachable!(),
         }
@@ -1479,7 +1570,7 @@ where
         update: U,
         f: F,
         guard: &'g impl VerifiedGuard,
-    ) -> &'g V
+    ) -> Result<&'g V, AllocError>
     where
         F: FnOnce() -> V,
         U: Fn(&V) -> V,
@@ -1497,7 +1588,7 @@ where
             None => Operation::Insert((f.take().unwrap())()),
         };
 
-        match self.compute(key, compute, guard) {
+        Ok(match self.compute(key, compute, guard)? {
             // Return the updated value.
             Compute::Updated {
                 new: (_, value), ..
@@ -1507,7 +1598,7 @@ where
             Compute::Inserted(_, value) => value,
 
             _ => unreachable!(),
-        }
+        })
     }
 
     /// Update an entry with a CAS function.
@@ -1520,7 +1611,7 @@ where
         key: K,
         compute: F,
         guard: &'g impl VerifiedGuard,
-    ) -> Compute<'g, K, V, T>
+    ) -> Result<Compute<'g, K, V, T>, AllocError>
     where
         F: FnMut(Option<(&'g K, &'g V)>) -> Operation<V, T>,
     {
@@ -1533,10 +1624,19 @@ where
         let result = unsafe { self.compute_with(&mut entry, ComputeState::new(compute), guard) };
 
         // Deallocate the entry if it was not inserted.
-        if matches!(result, Compute::Removed(..) | Compute::Aborted(_)) {
+        //
+        // Note that the entry's value is uninitialized if the operation failed before
+        // it could be written, so we only drop the key.
+        let uninitialized = matches!(
+            result,
+            Err(_) | Ok(Compute::Removed(..)) | Ok(Compute::Aborted(_))
+        );
+
+        if uninitialized {
             if let LazyEntry::Init(entry) = entry {
-                // Safety: The entry was allocated but not inserted into the map.
-                let _ = unsafe { Box::from_raw(entry) };
+                // Safety: The entry was allocated in our allocator but not inserted
+                // into the map.
+                unsafe { alloc::drop_value::<Entry<K, MaybeUninit<V>>, A>(entry) };
             }
         }
 
@@ -1554,7 +1654,7 @@ where
         new_entry: &mut LazyEntry<K, V>,
         mut state: ComputeState<F, K, V, T>,
         guard: &'g impl VerifiedGuard,
-    ) -> Compute<'g, K, V, T>
+    ) -> Result<Compute<'g, K, V, T>, AllocError>
     where
         F: FnMut(Option<(&'g K, &'g V)>) -> Operation<V, T>,
     {
@@ -1569,11 +1669,11 @@ where
             match unsafe { state.next(None) } {
                 op @ Operation::Insert(_) => state.restore(None, op),
                 Operation::Remove => panic!("Cannot remove `None` entry."),
-                Operation::Abort(value) => return Compute::Aborted(value),
+                Operation::Abort(value) => return Ok(Compute::Aborted(value)),
             }
 
             // Initialize the table.
-            table = self.init(None);
+            table = self.init(None)?;
         }
 
         let (h1, h2) = self.hash(new_entry.key());
@@ -1602,10 +1702,10 @@ where
                     let value = match unsafe { state.next(None) } {
                         Operation::Insert(value) => value,
                         Operation::Remove => panic!("Cannot remove `None` entry."),
-                        Operation::Abort(value) => return Compute::Aborted(value),
+                        Operation::Abort(value) => return Ok(Compute::Aborted(value)),
                     };
 
-                    let new_entry = new_entry.init();
+                    let new_entry = new_entry.init(&self.allocator)?;
                     // Safety: `new_entry` was just allocated above and is valid for writes.
                     unsafe { (*new_entry).value = MaybeUninit::new(value) }
 
@@ -1621,7 +1721,7 @@ where
 
                             // Safety: `new_entry` was initialized above.
                             let new_ref = unsafe { &*new_entry.cast::<Entry<K, V>>() };
-                            return Compute::Inserted(&new_ref.key, &new_ref.value);
+                            return Ok(Compute::Inserted(&new_ref.key, &new_ref.value));
                         }
 
                         // Lost to a concurrent insert.
@@ -1699,11 +1799,11 @@ where
                     // Safety: `entry` is valid for reads.
                     let failure = match unsafe { state.next(Some(entry.ptr)) } {
                         // The operation was aborted.
-                        Operation::Abort(value) => return Compute::Aborted(value),
+                        Operation::Abort(value) => return Ok(Compute::Aborted(value)),
 
                         // Update the value.
                         Operation::Insert(value) => {
-                            let new_entry = new_entry.init();
+                            let new_entry = new_entry.init(&self.allocator)?;
 
                             // Safety: `new_entry` was just allocated above and is valid for writes.
                             unsafe { (*new_entry).value = MaybeUninit::new(value) }
@@ -1728,10 +1828,10 @@ where
                                     // Safety: `new_entry` was initialized above.
                                     let new_ref = unsafe { &*new_entry.cast::<Entry<K, V>>() };
 
-                                    return Compute::Updated {
+                                    return Ok(Compute::Updated {
                                         old: (&entry_ref.key, &entry_ref.value),
                                         new: (&new_ref.key, &new_ref.value),
-                                    };
+                                    });
                                 }
 
                                 // The update failed.
@@ -1779,7 +1879,7 @@ where
                                     // Safety: `entry` is a valid non-null entry that we found in the map
                                     // before replacing it.
                                     let entry_ref = unsafe { &(*entry.ptr) };
-                                    return Compute::Removed(&entry_ref.key, &entry_ref.value);
+                                    return Ok(Compute::Removed(&entry_ref.key, &entry_ref.value));
                                 }
 
                                 // The remove failed.
@@ -1814,7 +1914,7 @@ where
                                     continue 'probe;
                                 }
                                 Operation::Remove => panic!("Cannot remove `None` entry."),
-                                Operation::Abort(value) => return Compute::Aborted(value),
+                                Operation::Abort(value) => return Ok(Compute::Aborted(value)),
                             }
                         }
 
@@ -1827,7 +1927,7 @@ where
             };
 
             // Prepare to retry in the next table.
-            if let Some(next_table) = self.prepare_retry(copying, &mut help_copy, table, guard) {
+            if let Some(next_table) = self.prepare_retry(copying, &mut help_copy, table, guard)? {
                 table = next_table;
                 continue;
             }
@@ -1838,11 +1938,11 @@ where
             match unsafe { state.next(None) } {
                 // Need to insert into the new table.
                 op @ Operation::Insert(_) => {
-                    table = self.prepare_retry_insert(None, &mut help_copy, table, guard);
+                    table = self.prepare_retry_insert(None, &mut help_copy, table, guard)?;
                     state.restore(None, op);
                 }
                 // The operation was aborted.
-                Operation::Abort(value) => return Compute::Aborted(value),
+                Operation::Abort(value) => return Ok(Compute::Aborted(value)),
                 Operation::Remove => panic!("Cannot remove `None` entry."),
             }
         }
@@ -1850,19 +1950,20 @@ where
 }
 
 /// Resize operations.
-impl<K, V, S> HashMap<K, V, S>
+impl<K, V, S, A> HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     /// Allocate the initial table.
     #[cold]
     #[inline(never)]
-    fn init(&self, capacity: Option<usize>) -> Table<Entry<K, V>> {
+    fn init(&self, capacity: Option<usize>) -> Result<Table<Entry<K, V>>, AllocError> {
         const CAPACITY: usize = 32;
 
         // Allocate the table and mark it as the root.
-        let mut new = Table::alloc(capacity.unwrap_or(CAPACITY));
+        let mut new = Table::alloc(capacity.unwrap_or(CAPACITY), &self.allocator)?;
         *new.state_mut().status.get_mut() = State::PROMOTED;
 
         // Race to write the initial table.
@@ -1873,15 +1974,15 @@ where
             Ordering::Acquire,
         ) {
             // Successfully initialized the table.
-            Ok(_) => new,
+            Ok(_) => Ok(new),
 
             // Someone beat us, deallocate our table and use the table that was written.
             Err(found) => {
                 // Safety: We allocated the table above and never shared it.
-                unsafe { Table::dealloc(new) }
+                unsafe { Table::dealloc::<A>(new) }
 
                 // Safety: The table was just initialized.
-                unsafe { Table::from_raw(found) }
+                Ok(unsafe { Table::from_raw(found) })
             }
         }
     }
@@ -1893,7 +1994,7 @@ where
         &self,
         capacity: Option<usize>,
         table: Table<Entry<K, V>>,
-    ) -> Table<Entry<K, V>> {
+    ) -> Result<Table<Entry<K, V>>, AllocError> {
         // Avoid spinning in tests, which can hide race conditions.
         const SPIN_ALLOC: usize = if cfg!(any(test, debug_assertions)) {
             1
@@ -1903,7 +2004,7 @@ where
 
         // The next table is already allocated.
         if let Some(next) = table.next_table() {
-            return next;
+            return Ok(next);
         }
 
         let state = table.state();
@@ -1925,7 +2026,7 @@ where
 
                     // The table was initialized.
                     if let Some(next) = table.next_table() {
-                        return next;
+                        return Ok(next);
                     }
 
                     spun += 1;
@@ -1938,7 +2039,7 @@ where
 
         // The table was allocated while we were waiting for the lock.
         if let Some(next) = table.next_table() {
-            return next;
+            return Ok(next);
         }
 
         let current_capacity = table.len();
@@ -1979,11 +2080,14 @@ where
         );
 
         // Allocate the new table while holding the lock.
-        let next = Table::alloc(next_capacity);
+        //
+        // Note that the lock is released on failure, allowing another thread to
+        // retry the allocation.
+        let next = Table::alloc(next_capacity, &self.allocator)?;
         state.next.store(next.raw, Ordering::Release);
         drop(_allocating);
 
-        next
+        Ok(next)
     }
 
     /// Help along with an existing resize operation, returning the new root table.
@@ -1997,19 +2101,19 @@ where
         copy_all: bool,
         table: &Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) -> Table<Entry<K, V>> {
+    ) -> Result<Table<Entry<K, V>>, AllocError> {
         match self.resize {
             ResizeMode::Blocking => self.help_copy_blocking(table, guard),
             ResizeMode::Incremental(chunk) => {
-                let copied_to = self.help_copy_incremental(chunk, copy_all, guard);
+                let copied_to = self.help_copy_incremental(chunk, copy_all, guard)?;
 
                 if !copy_all {
                     // If we weren't trying to linearize, we have to write to the next table
                     // even if the copy hasn't completed yet.
-                    return table.next_table().unwrap();
+                    return Ok(table.next_table().unwrap());
                 }
 
-                copied_to
+                Ok(copied_to)
             }
         }
     }
@@ -2021,19 +2125,19 @@ where
         &self,
         table: &Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) -> Table<Entry<K, V>> {
+    ) -> Result<Table<Entry<K, V>>, AllocError> {
         // Load the next table.
         let mut next = table.next_table().unwrap();
 
         'copy: loop {
             // Make sure we are copying to the correct table.
             while next.state().status.load(Ordering::Relaxed) == State::ABORTED {
-                next = self.get_or_alloc_next(None, next);
+                next = self.get_or_alloc_next(None, next)?;
             }
 
             // The copy already completed
             if self.try_promote(table, &next, 0, guard) {
-                return next;
+                return Ok(next);
             }
 
             let copy_chunk = table.len().min(4096);
@@ -2069,7 +2173,7 @@ where
                         next.state().status.store(State::ABORTED, Ordering::SeqCst);
 
                         // Allocate the next table.
-                        let allocated = self.get_or_alloc_next(None, next);
+                        let allocated = self.get_or_alloc_next(None, next)?;
 
                         // Wake anyone waiting for us to finish.
                         let state = next.state();
@@ -2085,7 +2189,7 @@ where
 
                 // Are we done?
                 if self.try_promote(table, &next, copied, guard) {
-                    return next;
+                    return Ok(next);
                 }
 
                 // If the resize was aborted while we were copying, continue in the new table.
@@ -2119,7 +2223,7 @@ where
 
                 // The copy has completed.
                 if status == State::PROMOTED {
-                    return next;
+                    return Ok(next);
                 }
 
                 // Copy chunks are relatively small and we expect to finish quickly,
@@ -2187,6 +2291,8 @@ where
         // entry is non-null, meaning that it is valid for reads.
         unsafe {
             self.insert_copy(entry.ptr.unpack(), false, next_table, guard)
+                // Safety: `insert_copy` never allocates when `resize` is `false`.
+                .unwrap_unchecked()
                 .is_some()
         }
     }
@@ -2199,20 +2305,20 @@ where
         chunk: usize,
         block: bool,
         guard: &impl VerifiedGuard,
-    ) -> Table<Entry<K, V>> {
+    ) -> Result<Table<Entry<K, V>>, AllocError> {
         // Always help the highest priority root resize.
         let table = self.root(guard);
 
         // Load the next table.
         let Some(next) = table.next_table() else {
             // The copy we tried to help was already promoted.
-            return table;
+            return Ok(table);
         };
 
         loop {
             // The copy already completed.
             if self.try_promote(&table, &next, 0, guard) {
-                return next;
+                return Ok(next);
             }
 
             loop {
@@ -2236,7 +2342,14 @@ where
                     // Copy the entry.
                     //
                     // Safety: We verified that `i` is in-bounds above.
-                    unsafe { self.copy_at_incremental(i, &table, &next, guard) };
+                    //
+                    // Note that a failed copy has already been accounted for in the
+                    // copy state, so the entries we did copy are not lost.
+                    if let Err(err) = unsafe { self.copy_at_incremental(i, &table, &next, guard) } {
+                        self.try_promote(&table, &next, copied, guard);
+                        return Err(err);
+                    }
+
                     copied += 1;
                 }
 
@@ -2245,13 +2358,13 @@ where
                 // Only copy a single chunk if promotion fails, unless we are forced
                 // to complete the resize.
                 if self.try_promote(&table, &next, copied, guard) || !block {
-                    return next;
+                    return Ok(next);
                 }
             }
 
             // There are no entries that we can copy, block if necessary.
             if !block {
-                return next;
+                return Ok(next);
             }
 
             let state = next.state();
@@ -2273,7 +2386,13 @@ where
                 // when we are unparked.
                 let status = state.status.load(Ordering::Acquire);
                 if status == State::PROMOTED {
-                    return next;
+                    return Ok(next);
+                }
+
+                // This resize can never complete, as entries were claimed by a copier
+                // that ran out of memory. Report the failure rather than blocking forever.
+                if state.abandoned.load(Ordering::Acquire) > 0 {
+                    return Err(AllocError);
                 }
 
                 // Copy chunks are relatively small and we expect to finish quickly,
@@ -2305,7 +2424,7 @@ where
         table: &Table<Entry<K, V>>,
         next_table: &Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) {
+    ) -> Result<(), AllocError> {
         // Safety: The caller guarantees that the index is in-bounds.
         let entry = unsafe { table.entry(i) };
 
@@ -2314,7 +2433,7 @@ where
 
         // The entry is a tombstone.
         if found.raw == Entry::TOMBSTONE {
-            return;
+            return Ok(());
         }
 
         // There is nothing to copy, we're done.
@@ -2323,7 +2442,7 @@ where
             //
             // Safety: The caller guarantees that the index is in-bounds.
             unsafe { table.meta(i) }.store(meta::TOMBSTONE, Ordering::Release);
-            return;
+            return Ok(());
         }
 
         // Mark the entry as borrowed so writers in the new table know it was copied.
@@ -2335,9 +2454,27 @@ where
         // or removals wait until we complete the copy, and allowing us to get
         // away without a protected load. Additionally, we verified that the
         // entry is non-null, meaning that it is valid for reads.
-        unsafe {
-            self.insert_copy(new_entry, true, next_table, guard)
-                .unwrap();
+        let inserted = unsafe { self.insert_copy(new_entry, true, next_table, guard) };
+
+        if let Err(err) = inserted {
+            // We ran out of memory before we could copy the entry.
+            //
+            // Restore the entry so that writers blocked on the copy can make progress.
+            // Note that we hold exclusive access to the entry, as we are the only
+            // thread that claimed this index and the `COPYING` bit blocks all writers.
+            //
+            // Note that the `SeqCst` is necessary to make the store visible to threads
+            // that are unparked.
+            entry.store(found.raw, Ordering::SeqCst);
+            table.state().parker.unpark(entry);
+
+            // Record that this resize can never complete, as we already claimed the
+            // entry but will not copy it.
+            let state = next_table.state();
+            state.abandoned.fetch_add(1, Ordering::Release);
+            state.parker.unpark(&state.status);
+
+            return Err(err);
         }
 
         // Mark the entry as copied.
@@ -2354,6 +2491,8 @@ where
 
         // Notify any writers that the copy has completed.
         table.state().parker.unpark(entry);
+
+        Ok(())
     }
 
     // Copy an entry into the table, returning the index it was inserted into.
@@ -2370,7 +2509,7 @@ where
         resize: bool,
         table: &Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) -> Option<(Table<Entry<K, V>>, usize)> {
+    ) -> Result<Option<(Table<Entry<K, V>>, usize)>, AllocError> {
         // Safety: The new entry is guaranteed to be valid for reads.
         let key = unsafe { &(*new_entry.ptr).key };
 
@@ -2406,7 +2545,7 @@ where
                         Ok(_) => {
                             // Update the metadata table.
                             meta_entry.store(h2, Ordering::Release);
-                            return Some((table, probe.i));
+                            return Ok(Some((table, probe.i)));
                         }
                         Err(found) => {
                             let found = found.unpack();
@@ -2437,11 +2576,11 @@ where
             }
 
             if !resize {
-                return None;
+                return Ok(None);
             }
 
             // Insert into the next table.
-            table = self.get_or_alloc_next(None, table);
+            table = self.get_or_alloc_next(None, table)?;
         }
     }
 
@@ -2473,6 +2612,12 @@ where
             // We can't promote a nested copy before it's parent has finished, as
             // it may not contain all the entries in the table.
             if table.raw == root {
+                // Reserve the retirement of the old table before committing the
+                // promotion, as the promotion cannot be undone. Note that this is
+                // best-effort: if it fails, or is invalidated before we retire, the
+                // table is leaked instead.
+                let _ = guard.reserve_retire();
+
                 // Try to update the root.
                 if self
                     .table
@@ -2490,12 +2635,19 @@ where
                     // Safety: `table.raw` is a valid pointer to the table we just copied from.
                     // Additionally, the CAS above made the previous table unreachable from the
                     // root pointer, allowing it to be safely retired.
-                    unsafe {
+                    let retired = unsafe {
                         guard.defer_retire(table.raw, |table, collector| {
                             // Note that we do not drop entries because they have been copied to
                             // the new root.
-                            drop_table(Table::from_raw(table), collector);
-                        });
+                            drop_table::<K, V, A>(Table::from_raw(table), collector);
+                        })
+                    };
+
+                    // The promotion is already committed, so the table cannot be
+                    // restored. Leak it rather than freeing memory that is still
+                    // reachable by concurrent readers.
+                    if retired.is_err() {
+                        self.record_leak();
                     }
                 }
 
@@ -2518,17 +2670,17 @@ where
         &self,
         mut table: Table<Entry<K, V>>,
         guard: &impl VerifiedGuard,
-    ) -> Table<Entry<K, V>> {
+    ) -> Result<Table<Entry<K, V>>, AllocError> {
         if self.is_incremental() {
             // If we're in incremental resize mode, we need to complete any in-progress resizes to
             // ensure we don't miss any entries in the next table. We can't iterate over both because
             // we risk returning the same entry twice.
             while table.next_table().is_some() {
-                table = self.help_copy(true, &table, guard);
+                table = self.help_copy(true, &table, guard)?;
             }
         }
 
-        table
+        Ok(table)
     }
 
     // Wait for an incremental copy of a given entry to complete.
@@ -2579,15 +2731,28 @@ where
         match self.resize {
             // Safety: In blocking resize mode, we only ever write to the root table, so the entry
             // is inaccessible from all tables.
-            ResizeMode::Blocking => unsafe {
-                guard.defer_retire(entry.ptr, seize::reclaim::boxed);
-            },
+            ResizeMode::Blocking => {
+                // Safety: Guaranteed by the caller.
+                let retired =
+                    unsafe { guard.defer_retire(entry.ptr, alloc::reclaim_value::<Entry<K, V>, A>) };
+
+                if retired.is_err() {
+                    self.record_leak();
+                }
+            }
             // In incremental resize mode, the entry may be accessible in previous tables.
             ResizeMode::Incremental(_) => {
                 if entry.tag() & Entry::BORROWED == 0 {
                     // Safety: If the entry is not borrowed, meaning it is not in any previous tables,
                     // it is inaccessible even if the current table is not root. Thus we can safely retire.
-                    unsafe { guard.defer_retire(entry.ptr, seize::reclaim::boxed) };
+                    let retired = unsafe {
+                        guard.defer_retire(entry.ptr, alloc::reclaim_value::<Entry<K, V>, A>)
+                    };
+
+                    if retired.is_err() {
+                        self.record_leak();
+                    }
+
                     return;
                 }
 
@@ -2599,7 +2764,14 @@ where
                     if table.raw == root.raw {
                         // Safety: The root table is our table or a table that succeeds ours.
                         // Thus any previous tables are unreachable from the root, so we can safely retire.
-                        unsafe { guard.defer_retire(entry.ptr, seize::reclaim::boxed) };
+                        let retired = unsafe {
+                            guard.defer_retire(entry.ptr, alloc::reclaim_value::<Entry<K, V>, A>)
+                        };
+
+                        if retired.is_err() {
+                            self.record_leak();
+                        }
+
                         return;
                     }
 
@@ -2616,7 +2788,15 @@ where
 
                     // Defer the entry to be retired by the table we are copying from.
                     if next.raw == table.raw {
-                        prev.state().deferred.push(entry.ptr);
+                        if prev
+                            .state()
+                            .deferred
+                            .push(entry.ptr, &self.allocator)
+                            .is_err()
+                        {
+                            self.record_leak();
+                        }
+
                         return;
                     }
 
@@ -2723,7 +2903,7 @@ impl<K, V, G> Clone for Iter<'_, K, V, G> {
     }
 }
 
-impl<K, V, S> Drop for HashMap<K, V, S> {
+impl<K, V, S, A: Allocator + Clone> Drop for HashMap<K, V, S, A> {
     fn drop(&mut self) {
         let mut raw = *self.table.get_mut();
 
@@ -2746,15 +2926,21 @@ impl<K, V, S> Drop for HashMap<K, V, S> {
 
             // Safety: We have unique access to the table and do
             // not access the entries after this call.
-            unsafe { drop_entries(table) };
+            unsafe { drop_entries::<K, V, A>(table) };
 
             // Safety: We have unique access to the table and do
             // not access it after this call.
-            unsafe { drop_table(table, &self.collector) };
+            unsafe { drop_table::<K, V, A>(table, &self.collector) };
 
             // Continue for all nested tables.
             raw = next;
         }
+
+        // Deallocate the length counter.
+        //
+        // Safety: The counter was allocated in this allocator and is never
+        // accessed after this point.
+        unsafe { self.count.dealloc(&self.allocator) };
     }
 }
 
@@ -2763,7 +2949,7 @@ impl<K, V, S> Drop for HashMap<K, V, S> {
 // # Safety
 //
 // The table entries must not be accessed after this call.
-unsafe fn drop_entries<K, V>(table: Table<Entry<K, V>>) {
+unsafe fn drop_entries<K, V, A: Allocator>(table: Table<Entry<K, V>>) {
     for i in 0..table.len() {
         // Safety: `i` is in-bounds and we have unique access to the table.
         let entry = unsafe { (*table.entry(i).as_ptr()).unpack() };
@@ -2779,7 +2965,7 @@ unsafe fn drop_entries<K, V>(table: Table<Entry<K, V>>) {
         // not be accessed after this call. Additionally, we ensured
         // that the entry is not copied to avoid double freeing entries
         // that may exist in multiple tables.
-        unsafe { drop(Box::from_raw(entry.ptr)) }
+        unsafe { alloc::drop_value::<Entry<K, V>, A>(entry.ptr) }
     }
 }
 
@@ -2788,7 +2974,11 @@ unsafe fn drop_entries<K, V>(table: Table<Entry<K, V>>) {
 // # Safety
 //
 // The table must not be accessed after this call.
-unsafe fn drop_table<K, V>(mut table: Table<Entry<K, V>>, collector: &Collector) {
+unsafe fn drop_table<K, V, A: Allocator>(mut table: Table<Entry<K, V>>, collector: &Collector) {
+    // Safety: The table is still allocated, and `A` is the allocator it was
+    // allocated in.
+    let allocator: &A = unsafe { table.allocator() };
+
     // Drop any entries that were deferred during an incremental resize.
     //
     // Safety: Entries are deferred after they are made unreachable from the
@@ -2798,15 +2988,21 @@ unsafe fn drop_table<K, V>(mut table: Table<Entry<K, V>>, collector: &Collector)
     // this table to have been retired, it also must no longer be accessible from the root,
     // meaning that the entry has been totally removed from the map, and can be safely
     // retired.
-    table
-        .state_mut()
-        .deferred
-        .drain(|entry| unsafe { collector.retire(entry, seize::reclaim::boxed) });
+    // Note that a failed retirement leaks the entry. This is the one leak that
+    // cannot be recorded on the map, as reclaimers run without access to it.
+    unsafe {
+        table.state_mut().deferred.drain(
+            |entry| {
+                let _ = collector.retire(entry, alloc::reclaim_value::<Entry<K, V>, A>);
+            },
+            allocator,
+        )
+    };
 
     // Deallocate the table.
     //
     // Safety: The caller guarantees that the table will not be accessed after this call.
-    unsafe { Table::dealloc(table) };
+    unsafe { Table::dealloc::<A>(table) };
 }
 
 // Entry metadata, inspired by `hashbrown`.

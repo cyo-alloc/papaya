@@ -1,5 +1,8 @@
-use std::ptr;
+use std::alloc::Layout;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::alloc::{self, AllocError, Allocator};
 
 /// A simple lock-free, append-only, stack of pointers.
 ///
@@ -27,12 +30,20 @@ impl<T> Stack<T> {
         }
     }
 
-    /// Add an entry to the stack.
-    pub fn push(&self, value: T) {
-        let node = Box::into_raw(Box::new(Node {
-            value,
-            next: ptr::null_mut(),
-        }));
+    /// Add an entry to the stack, allocating the node in the given allocator.
+    pub fn push<A>(&self, value: T, allocator: &A) -> Result<(), AllocError>
+    where
+        A: Allocator,
+    {
+        let node = alloc::alloc(allocator, Layout::new::<Node<T>>())?.as_ptr() as *mut Node<T>;
+
+        // Safety: We just allocated the node above.
+        unsafe {
+            node.write(Node {
+                value,
+                next: ptr::null_mut(),
+            })
+        }
 
         loop {
             // Load the head node.
@@ -54,21 +65,40 @@ impl<T> Stack<T> {
                 break;
             }
         }
+
+        Ok(())
     }
 
-    /// Drain all elements from the stack.
-    pub fn drain(&mut self, mut f: impl FnMut(T)) {
+    /// Drain all elements from the stack, deallocating the nodes.
+    ///
+    /// # Safety
+    ///
+    /// The allocator must be the one all nodes in this stack were allocated in.
+    pub unsafe fn drain<A>(&mut self, mut f: impl FnMut(T), allocator: &A)
+    where
+        A: Allocator,
+    {
         let mut head = *self.head.get_mut();
 
         while !head.is_null() {
-            // Safety: We have `&mut self` and the node is non-null.
-            let owned_head = unsafe { Box::from_raw(head) };
+            // Safety: We have `&mut self` and the node is non-null. Additionally,
+            // the caller guarantees that the node was allocated in `allocator`.
+            let (value, next) = unsafe {
+                let node = ptr::read(head);
+
+                allocator.deallocate(
+                    NonNull::new_unchecked(head.cast::<u8>()),
+                    Layout::new::<Node<T>>(),
+                );
+
+                (node.value, node.next)
+            };
 
             // Drain the element.
-            f(owned_head.value);
+            f(value);
 
             // Continue iterating over the stack.
-            head = owned_head.next;
+            head = next;
         }
     }
 }

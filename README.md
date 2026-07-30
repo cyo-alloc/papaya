@@ -16,6 +16,7 @@ See [the documentation](https://docs.rs/papaya/latest) to get started.
 - Extremely scalable, low-latency reads (see [performance](#performance)).
 - Predictable latency across all operations.
 - Efficient memory usage, with garbage collection powered by [`seize`].
+- Support for [custom allocators], with no aborts on allocation failure.
 
 ## Performance
 
@@ -26,3 +27,19 @@ See [the documentation](https://docs.rs/papaya/latest) to get started.
 [benchmarks]: ./BENCHMARKS.md
 [`seize`]: https://github.com/ibraheemdev/seize
 [incremental resizing]: https://docs.rs/papaya/latest/papaya/enum.ResizeMode.html
+[custom allocators]: https://docs.rs/papaya/latest/papaya/alloc/index.html
+
+## Allocation
+
+`papaya` never aborts on allocation failure. All memory, including the memory the
+garbage collector uses to track retired entries, comes from a configurable
+[`Allocator`], and every operation that may allocate returns a `Result`, leaving
+the map unchanged on failure. Reads never allocate and stay infallible.
+
+Two caveats. Removing an entry always succeeds, but if the collector cannot
+allocate to track the retirement, the entry is leaked and its destructor never
+runs; this is counted by `HashMap::leaked`. And the standard library traits that
+cannot report an error — `Default`, `Clone`, `FromIterator`, `Extend`,
+`IntoIterator`, `Debug`, and `PartialEq` — panic instead.
+
+[`Allocator`]: https://docs.rs/papaya/latest/papaya/alloc/trait.Allocator.html

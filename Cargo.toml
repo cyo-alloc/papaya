@@ -14,7 +14,7 @@ exclude = ["assets/*"]
 
 [dependencies]
 equivalent = "1"
-seize = "0.5"
+seize = { git = "https://github.com/cyo-alloc/seize.git", rev = "ece8cbd5dda568004bbea35b0b322809acd582da" }
 serde = { version = "1", optional = true }
 
 [dev-dependencies]

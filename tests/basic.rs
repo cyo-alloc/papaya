@@ -17,15 +17,15 @@ fn new() {
 fn clear() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         {
-            map.insert(0, 1, &guard);
-            map.insert(1, 1, &guard);
-            map.insert(2, 1, &guard);
-            map.insert(3, 1, &guard);
-            map.insert(4, 1, &guard);
+            map.insert(0, 1, &guard).unwrap();
+            map.insert(1, 1, &guard).unwrap();
+            map.insert(2, 1, &guard).unwrap();
+            map.insert(3, 1, &guard).unwrap();
+            map.insert(4, 1, &guard).unwrap();
         }
-        map.clear(&guard);
+        map.clear(&guard).unwrap();
         assert!(map.is_empty());
     });
 }
@@ -34,8 +34,8 @@ fn clear() {
 fn insert() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        let old = map.insert(42, 0, &guard);
+        let guard = map.guard().unwrap();
+        let old = map.insert(42, 0, &guard).unwrap();
         assert!(old.is_none());
     });
 }
@@ -44,7 +44,7 @@ fn insert() {
 fn get_empty() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         let e = map.get(&42, &guard);
         assert!(e.is_none());
     });
@@ -54,7 +54,7 @@ fn get_empty() {
 fn get_key_value_empty() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         let e = map.get_key_value(&42, &guard);
         assert!(e.is_none());
     });
@@ -64,8 +64,8 @@ fn get_key_value_empty() {
 fn remove_empty() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        let old = map.remove(&42, &guard);
+        let guard = map.guard().unwrap();
+        let old = map.remove(&42, &guard).unwrap();
         assert!(old.is_none());
     });
 }
@@ -75,18 +75,18 @@ fn remove_if() {
     with_map::<usize, usize>(|map| {
         let map = map();
 
-        assert_eq!(map.pin().remove_if(&1, |_k, _v| true), Ok(None));
+        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, _v| true).unwrap(), Ok(None));
 
-        map.pin().insert(1, 0);
+        map.pin().unwrap().insert(1, 0).unwrap();
 
-        assert_eq!(map.pin().remove_if(&0, |_k, _v| true), Ok(None));
-        assert_eq!(map.pin().remove_if(&1, |_k, _v| false), Err((&1, &0)));
-        assert_eq!(map.pin().remove_if(&1, |_k, v| *v == 1), Err((&1, &0)));
+        assert_eq!(map.pin().unwrap().remove_if(&0, |_k, _v| true).unwrap(), Ok(None));
+        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, _v| false).unwrap(), Err((&1, &0)));
+        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, v| *v == 1).unwrap(), Err((&1, &0)));
 
-        assert_eq!(map.pin().get(&1), Some(&0));
+        assert_eq!(map.pin().unwrap().get(&1), Some(&0));
 
-        assert_eq!(map.pin().remove_if(&1, |_k, v| *v == 0), Ok(Some((&1, &0))));
-        assert_eq!(map.pin().remove_if(&1, |_, _| true), Ok(None));
+        assert_eq!(map.pin().unwrap().remove_if(&1, |_k, v| *v == 0).unwrap(), Ok(Some((&1, &0))));
+        assert_eq!(map.pin().unwrap().remove_if(&1, |_, _| true).unwrap(), Ok(None));
     });
 }
 
@@ -94,10 +94,10 @@ fn remove_if() {
 fn insert_and_remove() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        map.insert(42, 0, &guard);
+        let guard = map.guard().unwrap();
+        map.insert(42, 0, &guard).unwrap();
         let old = map.remove(&42, &guard).unwrap();
-        assert_eq!(old, &0);
+        assert_eq!(old, Some(&0));
         assert!(map.get(&42, &guard).is_none());
     });
 }
@@ -106,10 +106,10 @@ fn insert_and_remove() {
 fn insert_and_get() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        map.insert(42, 0, &map.guard());
+        map.insert(42, 0, &map.guard().unwrap()).unwrap();
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &0);
         }
@@ -120,10 +120,10 @@ fn insert_and_get() {
 fn insert_and_get_key_value() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        map.insert(42, 0, &map.guard());
+        map.insert(42, 0, &map.guard().unwrap()).unwrap();
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get_key_value(&42, &guard).unwrap();
             assert_eq!(e, (&42, &0));
         }
@@ -134,13 +134,13 @@ fn insert_and_get_key_value() {
 fn reinsert() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        map.insert(42, 0, &guard);
-        let old = map.insert(42, 1, &guard);
+        let guard = map.guard().unwrap();
+        map.insert(42, 0, &guard).unwrap();
+        let old = map.insert(42, 1, &guard).unwrap();
         assert_eq!(old, Some(&0));
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &1);
         }
@@ -151,15 +151,15 @@ fn reinsert() {
 fn update() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        map.insert(42, 0, &guard);
+        let guard = map.guard().unwrap();
+        map.insert(42, 0, &guard).unwrap();
         assert_eq!(map.len(), 1);
-        let new = map.update(42, |v| v + 1, &guard);
+        let new = map.update(42, |v| v + 1, &guard).unwrap();
         assert_eq!(map.len(), 1);
         assert_eq!(new, Some(&1));
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &1);
         }
@@ -170,12 +170,12 @@ fn update() {
 fn update_empty() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        let new = map.update(42, |v| v + 1, &guard);
+        let guard = map.guard().unwrap();
+        let new = map.update(42, |v| v + 1, &guard).unwrap();
         assert!(new.is_none());
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             assert!(map.get(&42, &guard).is_none());
         }
     });
@@ -185,28 +185,28 @@ fn update_empty() {
 fn update_or_insert() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
-        let result = map.update_or_insert(42, |v| v + 1, 0, &guard);
+        let result = map.update_or_insert(42, |v| v + 1, 0, &guard).unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &0);
         }
 
-        let result = map.update_or_insert(42, |v| v + 1, 0, &guard);
+        let result = map.update_or_insert(42, |v| v + 1, 0, &guard).unwrap();
         assert_eq!(result, &1);
         assert_eq!(map.len(), 1);
 
-        let result = map.update_or_insert(42, |v| v + 1, 0, &guard);
+        let result = map.update_or_insert(42, |v| v + 1, 0, &guard).unwrap();
         assert_eq!(result, &2);
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &2);
         }
@@ -217,28 +217,28 @@ fn update_or_insert() {
 fn update_or_insert_with() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
-        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard);
+        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard).unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &0);
         }
 
-        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard);
+        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard).unwrap();
         assert_eq!(result, &1);
         assert_eq!(map.len(), 1);
 
-        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard);
+        let result = map.update_or_insert_with(42, |v| v + 1, || 0, &guard).unwrap();
         assert_eq!(result, &2);
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &2);
         }
@@ -249,19 +249,19 @@ fn update_or_insert_with() {
 fn get_or_insert() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
-        let result = map.get_or_insert(42, 0, &guard);
+        let result = map.get_or_insert(42, 0, &guard).unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &0);
         }
 
-        let result = map.get_or_insert(42, 1, &guard);
+        let result = map.get_or_insert(42, 1, &guard).unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
     });
@@ -271,19 +271,19 @@ fn get_or_insert() {
 fn try_insert() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
-        assert_eq!(map.try_insert(42, 1, &guard), Ok(&1));
+        assert_eq!(map.try_insert(42, 1, &guard).unwrap(), Ok(&1));
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &1);
         }
 
         assert_eq!(
-            map.try_insert(42, 2, &guard),
+            map.try_insert(42, 2, &guard).unwrap(),
             Err(OccupiedError {
                 current: &1,
                 not_inserted: 2
@@ -292,12 +292,12 @@ fn try_insert() {
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &1);
         }
 
-        assert_eq!(map.try_insert(43, 2, &guard), Ok(&2));
+        assert_eq!(map.try_insert(43, 2, &guard).unwrap(), Ok(&2));
     });
 }
 
@@ -305,13 +305,13 @@ fn try_insert() {
 fn try_insert_with() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
-        map.try_insert_with(42, || 1, &guard).unwrap();
+        map.try_insert_with(42, || 1, &guard).unwrap().unwrap();
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &1);
         }
@@ -321,17 +321,17 @@ fn try_insert_with() {
             called = true;
             2
         };
-        assert_eq!(map.try_insert_with(42, insert, &guard), Err(&1));
+        assert_eq!(map.try_insert_with(42, insert, &guard).unwrap(), Err(&1));
         assert_eq!(map.len(), 1);
         assert!(!called);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &1);
         }
 
-        assert_eq!(map.try_insert_with(43, || 2, &guard), Ok(&2));
+        assert_eq!(map.try_insert_with(43, || 2, &guard).unwrap(), Ok(&2));
     });
 }
 
@@ -339,19 +339,19 @@ fn try_insert_with() {
 fn get_or_insert_with() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
-        let result = map.get_or_insert_with(42, || 0, &guard);
+        let result = map.get_or_insert_with(42, || 0, &guard).unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             let e = map.get(&42, &guard).unwrap();
             assert_eq!(e, &0);
         }
 
-        let result = map.get_or_insert_with(42, || 1, &guard);
+        let result = map.get_or_insert_with(42, || 1, &guard).unwrap();
         assert_eq!(result, &0);
         assert_eq!(map.len(), 1);
     });
@@ -361,7 +361,7 @@ fn get_or_insert_with() {
 fn compute() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let map = map.pin();
+        let map = map.pin().unwrap();
 
         for i in 0..100 {
             let compute = |entry| match entry {
@@ -371,20 +371,20 @@ fn compute() {
             };
 
             assert_eq!(map.len(), 0);
-            assert_eq!(map.compute(i, compute), Compute::Aborted(()));
+            assert_eq!(map.compute(i, compute).unwrap(), Compute::Aborted(()));
             assert_eq!(map.get(&i), None);
 
-            map.compute(i, |_| Operation::Insert::<_, ()>(1));
+            map.compute(i, |_| Operation::Insert::<_, ()>(1)).unwrap();
             assert_eq!(map.len(), 1);
 
             assert_eq!(
-                map.compute(i, compute),
+                map.compute(i, compute).unwrap(),
                 Compute::Updated {
                     old: (&i, &1),
                     new: (&i, &2),
                 }
             );
-            assert_eq!(map.compute(i, compute), Compute::Removed(&i, &2));
+            assert_eq!(map.compute(i, compute).unwrap(), Compute::Removed(&i, &2));
             assert_eq!(map.len(), 0);
         }
     });
@@ -399,20 +399,20 @@ fn concurrent_insert() {
         let map1 = map.clone();
         let t1 = std::thread::spawn(move || {
             for i in 0..64 {
-                map1.insert(i, 0, &map1.guard());
+                map1.insert(i, 0, &map1.guard().unwrap()).unwrap();
             }
         });
         let map2 = map.clone();
         let t2 = std::thread::spawn(move || {
             for i in 0..64 {
-                map2.insert(i, 1, &map2.guard());
+                map2.insert(i, 1, &map2.guard().unwrap()).unwrap();
             }
         });
 
         t1.join().unwrap();
         t2.join().unwrap();
 
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..64 {
             let v = map.get(&i, &guard).unwrap();
             assert!(v == &0 || v == &1);
@@ -430,26 +430,26 @@ fn concurrent_remove() {
         let map = Arc::new(map);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..64 {
-                map.insert(i, i, &guard);
+                map.insert(i, i, &guard).unwrap();
             }
         }
 
         let map1 = map.clone();
         let t1 = std::thread::spawn(move || {
-            let guard = map1.guard();
+            let guard = map1.guard().unwrap();
             for i in 0..64 {
-                if let Some(v) = map1.remove(&i, &guard) {
+                if let Some(v) = map1.remove(&i, &guard).unwrap() {
                     assert_eq!(v, &i);
                 }
             }
         });
         let map2 = map.clone();
         let t2 = std::thread::spawn(move || {
-            let guard = map2.guard();
+            let guard = map2.guard().unwrap();
             for i in 0..64 {
-                if let Some(v) = map2.remove(&i, &guard) {
+                if let Some(v) = map2.remove(&i, &guard).unwrap() {
                     assert_eq!(v, &i);
                 }
             }
@@ -459,7 +459,7 @@ fn concurrent_remove() {
         t2.join().unwrap();
 
         // after joining the threads, the map should be empty
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..64 {
             assert!(map.get(&i, &guard).is_none());
         }
@@ -473,25 +473,25 @@ fn concurrent_update() {
         let map = Arc::new(map);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..64 {
-                map.insert(i, i, &guard);
+                map.insert(i, i, &guard).unwrap();
             }
         }
 
         let map1 = map.clone();
         let t1 = std::thread::spawn(move || {
-            let guard = map1.guard();
+            let guard = map1.guard().unwrap();
             for i in 0..64 {
-                let new = *map1.update(i, |v| v + 1, &guard).unwrap();
+                let new = *map1.update(i, |v| v + 1, &guard).unwrap().unwrap();
                 assert!(new == i + 1 || new == i + 2);
             }
         });
         let map2 = map.clone();
         let t2 = std::thread::spawn(move || {
-            let guard = map2.guard();
+            let guard = map2.guard().unwrap();
             for i in 0..64 {
-                let new = *map2.update(i, |v| v + 1, &guard).unwrap();
+                let new = *map2.update(i, |v| v + 1, &guard).unwrap().unwrap();
                 assert!(new == i + 1 || new == i + 2);
             }
         });
@@ -500,7 +500,7 @@ fn concurrent_update() {
         t2.join().unwrap();
 
         // after joining the threads, the map should be empty
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..64 {
             assert_eq!(map.get(&i, &guard), Some(&(i + 2)));
         }
@@ -519,25 +519,25 @@ fn concurrent_resize_and_get() {
         let map = Arc::new(map);
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..1024 {
-                map.insert(i, i, &guard);
+                map.insert(i, i, &guard).unwrap();
             }
         }
 
         let map1 = map.clone();
         // t1 is using reserve to trigger a bunch of resizes
         let t1 = std::thread::spawn(move || {
-            let guard = map1.guard();
+            let guard = map1.guard().unwrap();
             // there should be 2 ** 10 capacity already, so trigger additional resizes
             for power in 11..16 {
-                map1.reserve(1 << power, &guard);
+                map1.reserve(1 << power, &guard).unwrap();
             }
         });
         let map2 = map.clone();
         // t2 is retrieving existing keys a lot, attempting to encounter a BinEntry::Moved
         let t2 = std::thread::spawn(move || {
-            let guard = map2.guard();
+            let guard = map2.guard().unwrap();
             for _ in 0..32 {
                 for i in 0..1024 {
                     let v = map2.get(&i, &guard).unwrap();
@@ -551,7 +551,7 @@ fn concurrent_resize_and_get() {
 
         // make sure all the entries still exist after all the resizes
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
 
             for i in 0..1024 {
                 let v = map.get(&i, &guard).unwrap();
@@ -568,7 +568,7 @@ fn current_kv_dropped() {
 
     with_map::<Arc<usize>, Arc<usize>>(|map| {
         let map = map();
-        map.insert(dropped1.clone(), dropped2.clone(), &map.guard());
+        map.insert(dropped1.clone(), dropped2.clone(), &map.guard().unwrap()).unwrap();
         assert_eq!(Arc::strong_count(&dropped1), 2);
         assert_eq!(Arc::strong_count(&dropped2), 2);
 
@@ -599,15 +599,15 @@ fn different_size_maps_not_equal() {
         with_map::<usize, usize>(|map2| {
             let map2 = map2();
             {
-                let guard1 = map1.guard();
-                let guard2 = map2.guard();
+                let guard1 = map1.guard().unwrap();
+                let guard2 = map2.guard().unwrap();
 
-                map1.insert(1, 0, &guard1);
-                map1.insert(2, 0, &guard1);
-                map1.insert(3, 0, &guard1);
+                map1.insert(1, 0, &guard1).unwrap();
+                map1.insert(2, 0, &guard1).unwrap();
+                map1.insert(3, 0, &guard1).unwrap();
 
-                map2.insert(1, 0, &guard2);
-                map2.insert(2, 0, &guard2);
+                map2.insert(1, 0, &guard2).unwrap();
+                map2.insert(2, 0, &guard2).unwrap();
             }
 
             assert_ne!(map1, map2);
@@ -623,8 +623,8 @@ fn same_values_equal() {
         with_map::<usize, usize>(|map2| {
             let map2 = map2();
             {
-                map1.pin().insert(1, 0);
-                map2.pin().insert(1, 0);
+                map1.pin().unwrap().insert(1, 0).unwrap();
+                map2.pin().unwrap().insert(1, 0).unwrap();
             }
 
             assert_eq!(map1, map2);
@@ -640,8 +640,8 @@ fn different_values_not_equal() {
         with_map::<usize, usize>(|map2| {
             let map2 = map2();
             {
-                map1.pin().insert(1, 0);
-                map2.pin().insert(1, 1);
+                map1.pin().unwrap().insert(1, 0).unwrap();
+                map2.pin().unwrap().insert(1, 1).unwrap();
             }
 
             assert_ne!(map1, map2);
@@ -666,14 +666,14 @@ fn clone_map_empty() {
 fn clone_map_filled() {
     with_map::<&'static str, u32>(|map| {
         let map = map();
-        map.insert("FooKey", 0, &map.guard());
-        map.insert("BarKey", 10, &map.guard());
+        map.insert("FooKey", 0, &map.guard().unwrap()).unwrap();
+        map.insert("BarKey", 10, &map.guard().unwrap()).unwrap();
         let cloned_map = map.clone();
         assert_eq!(map.len(), cloned_map.len());
         assert_eq!(&map, &cloned_map);
 
         // test that we are not mapping the same tables
-        map.insert("NewItem", 100, &map.guard());
+        map.insert("NewItem", 100, &map.guard().unwrap()).unwrap();
         assert_ne!(&map, &cloned_map);
     });
 }
@@ -682,8 +682,8 @@ fn clone_map_filled() {
 fn default() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        map.insert(42, 0, &guard);
+        let guard = map.guard().unwrap();
+        map.insert(42, 0, &guard).unwrap();
 
         assert_eq!(map.get(&42, &guard), Some(&0));
     });
@@ -693,9 +693,9 @@ fn default() {
 fn debug() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
-        map.insert(42, 0, &guard);
-        map.insert(16, 8, &guard);
+        let guard = map.guard().unwrap();
+        map.insert(42, 0, &guard).unwrap();
+        map.insert(16, 8, &guard).unwrap();
 
         let formatted = format!("{:?}", map);
 
@@ -711,7 +711,7 @@ fn extend() {
 
     with_map::<usize, usize>(|map| {
         let map = map();
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
 
         let mut entries: Vec<(usize, usize)> = vec![(42, 0), (16, 6), (38, 42)];
         entries.sort_unstable();
@@ -719,7 +719,7 @@ fn extend() {
         (&map).extend(entries.clone().into_iter());
 
         let mut collected: Vec<(usize, usize)> = map
-            .iter(&guard)
+            .iter(&guard).unwrap()
             .map(|(key, value)| (*key, *value))
             .collect();
         collected.sort_unstable();
@@ -741,8 +741,8 @@ fn extend_ref() {
 
         (&map).extend(entries.clone().into_iter());
 
-        let guard = map.guard();
-        let mut collected: Vec<(&usize, &usize)> = map.iter(&guard).collect();
+        let guard = map.guard().unwrap();
+        let mut collected: Vec<(&usize, &usize)> = map.iter(&guard).unwrap().collect();
         collected.sort();
 
         assert_eq!(entries, collected);
@@ -765,9 +765,9 @@ fn from_iter_repeated() {
 
     let entries = vec![(0, 1), (0, 2), (0, 3)];
     let map: HashMap<_, _> = HashMap::from_iter(entries.into_iter());
-    let map = map.pin();
+    let map = map.pin().unwrap();
     assert_eq!(map.len(), 1);
-    assert_eq!(map.iter().collect::<Vec<_>>(), vec![(&0, &3)])
+    assert_eq!(map.iter().unwrap().collect::<Vec<_>>(), vec![(&0, &3)])
 }
 
 #[test]
@@ -776,7 +776,7 @@ fn len() {
         let map = map();
         let len = if cfg!(miri) { 100 } else { 10_000 };
         for i in 0..len {
-            map.pin().insert(i, i + 1);
+            map.pin().unwrap().insert(i, i + 1).unwrap();
         }
         assert_eq!(map.len(), len);
     });
@@ -792,11 +792,11 @@ fn iter() {
         let map = map();
         let len = if cfg!(miri) { 100 } else { 10_000 };
         for i in 0..len {
-            assert_eq!(map.pin().insert(i, i + 1), None);
+            assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
         }
 
         let v: Vec<_> = (0..len).map(|i| (i, i + 1)).collect();
-        let mut got: Vec<_> = map.pin().iter().map(|(&k, &v)| (k, v)).collect();
+        let mut got: Vec<_> = map.pin().unwrap().iter().unwrap().map(|(&k, &v)| (k, v)).collect();
         got.sort();
         assert_eq!(v, got);
     });
@@ -806,7 +806,7 @@ fn iter() {
 fn retain_empty() {
     with_map::<usize, usize>(|map| {
         let map = map();
-        map.pin().retain(|_, _| false);
+        map.pin().unwrap().retain(|_, _| false).unwrap();
         assert_eq!(map.len(), 0);
     });
 }
@@ -816,9 +816,9 @@ fn retain_all_false() {
     with_map::<usize, usize>(|map| {
         let map = map();
         for i in 0..100 {
-            map.pin().insert(i, i);
+            map.pin().unwrap().insert(i, i).unwrap();
         }
-        map.pin().retain(|_, _| false);
+        map.pin().unwrap().retain(|_, _| false).unwrap();
         assert_eq!(map.len(), 0);
     });
 }
@@ -828,9 +828,9 @@ fn retain_all_true() {
     with_map::<usize, usize>(|map| {
         let map = map();
         for i in 0..100 {
-            map.pin().insert(i, i);
+            map.pin().unwrap().insert(i, i).unwrap();
         }
-        map.pin().retain(|_, _| true);
+        map.pin().unwrap().retain(|_, _| true).unwrap();
         assert_eq!(map.len(), 100);
     });
 }
@@ -840,11 +840,11 @@ fn retain_some() {
     with_map::<usize, usize>(|map| {
         let map = map();
         for i in 0..100 {
-            map.pin().insert(i, i);
+            map.pin().unwrap().insert(i, i).unwrap();
         }
-        map.pin().retain(|_, v| *v < 5);
+        map.pin().unwrap().retain(|_, v| *v < 5).unwrap();
         assert_eq!(map.len(), 5);
-        let mut got: Vec<_> = map.pin().values().copied().collect();
+        let mut got: Vec<_> = map.pin().unwrap().values().unwrap().copied().collect();
         got.sort();
         assert_eq!(got, [0, 1, 2, 3, 4]);
     });
@@ -855,56 +855,56 @@ fn mixed() {
     const LEN: usize = if cfg!(miri) { 48 } else { 1024 };
     with_map::<usize, usize>(|map| {
         let map = map();
-        assert!(map.pin().get(&100).is_none());
-        map.pin().insert(100, 101);
-        assert_eq!(map.pin().get(&100), Some(&101));
-        map.pin().update(100, |x| x + 2);
-        assert_eq!(map.pin().get(&100), Some(&103));
+        assert!(map.pin().unwrap().get(&100).is_none());
+        map.pin().unwrap().insert(100, 101).unwrap();
+        assert_eq!(map.pin().unwrap().get(&100), Some(&101));
+        map.pin().unwrap().update(100, |x| x + 2).unwrap();
+        assert_eq!(map.pin().unwrap().get(&100), Some(&103));
 
-        assert!(map.pin().get(&200).is_none());
-        map.pin().insert(200, 202);
-        assert_eq!(map.pin().get(&200), Some(&202));
+        assert!(map.pin().unwrap().get(&200).is_none());
+        map.pin().unwrap().insert(200, 202).unwrap();
+        assert_eq!(map.pin().unwrap().get(&200), Some(&202));
 
-        assert!(map.pin().get(&300).is_none());
+        assert!(map.pin().unwrap().get(&300).is_none());
 
-        assert_eq!(map.pin().remove(&100), Some(&103));
-        assert_eq!(map.pin().remove(&200), Some(&202));
-        assert!(map.pin().remove(&300).is_none());
+        assert_eq!(map.pin().unwrap().remove(&100).unwrap(), Some(&103));
+        assert_eq!(map.pin().unwrap().remove(&200).unwrap(), Some(&202));
+        assert!(map.pin().unwrap().remove(&300).unwrap().is_none());
 
-        assert!(map.pin().get(&100).is_none());
-        assert!(map.pin().get(&200).is_none());
-        assert!(map.pin().get(&300).is_none());
+        assert!(map.pin().unwrap().get(&100).is_none());
+        assert!(map.pin().unwrap().get(&200).is_none());
+        assert!(map.pin().unwrap().get(&300).is_none());
 
         for i in 0..LEN {
-            assert_eq!(map.pin().insert(i, i + 1), None);
+            assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
         }
 
         for i in 0..LEN {
-            assert_eq!(map.pin().get(&i), Some(&(i + 1)));
+            assert_eq!(map.pin().unwrap().get(&i), Some(&(i + 1)));
         }
 
         for i in 0..LEN {
-            assert_eq!(map.pin().update(i, |i| i - 1), Some(&i));
+            assert_eq!(map.pin().unwrap().update(i, |i| i - 1).unwrap(), Some(&i));
         }
 
         for i in 0..LEN {
-            assert_eq!(map.pin().get(&i), Some(&i));
+            assert_eq!(map.pin().unwrap().get(&i), Some(&i));
         }
 
         for i in 0..LEN {
-            assert_eq!(map.pin().remove(&i), Some(&i));
+            assert_eq!(map.pin().unwrap().remove(&i).unwrap(), Some(&i));
         }
 
         for i in 0..LEN {
-            assert_eq!(map.pin().get(&i), None);
+            assert_eq!(map.pin().unwrap().get(&i), None);
         }
 
         for i in 0..(LEN * 2) {
-            assert_eq!(map.pin().insert(i, i + 1), None);
+            assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
         }
 
         for i in 0..(LEN * 2) {
-            assert_eq!(map.pin().get(&i), Some(&(i + 1)));
+            assert_eq!(map.pin().unwrap().get(&i), Some(&(i + 1)));
         }
     });
 }
@@ -918,9 +918,9 @@ mod hasher {
 
         with_map::<i32, i32>(|map| {
             let map = map();
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in range.clone() {
-                map.insert(i, i, &guard);
+                map.insert(i, i, &guard).unwrap();
             }
 
             assert!(!map.contains_key(&i32::min_value(), &guard));

@@ -28,9 +28,9 @@ fn contains_key_stress() {
             let mut content = vec![0; ENTRIES];
 
             {
-                let guard = map.guard();
+                let guard = map.guard().unwrap();
                 for k in 0..ENTRIES {
-                    map.insert(k, k, &guard);
+                    map.insert(k, k, &guard).unwrap();
                     content[k] = k;
                 }
             }
@@ -41,7 +41,7 @@ fn contains_key_stress() {
                 for _ in 0..threads {
                     s.spawn(|| {
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in 0..ENTRIES {
                             let key = content[i % content.len()];
                             assert!(map.contains_key(&key, &guard));
@@ -82,8 +82,8 @@ fn insert_stress() {
                         barrier.wait();
                         for _ in 0..ENTRIES {
                             let key = random();
-                            map.insert(key, key, &map.guard());
-                            assert!(map.contains_key(&key, &map.guard()));
+                            map.insert(key, key, &map.guard().unwrap()).unwrap();
+                            assert!(map.contains_key(&key, &map.guard().unwrap()));
                         }
                     });
                 }
@@ -136,11 +136,11 @@ fn insert_overwrite_stress() {
                         barrier.wait();
                         for i in entries {
                             let value = counters[i].fetch_add(1, Ordering::Relaxed);
-                            if let Some(&prev) = map.insert(i, value, &map.guard()) {
+                            if let Some(&prev) = map.insert(i, value, &map.guard().unwrap()).unwrap() {
                                 // Keep track of values we overwrite.
                                 seen[i].push(prev);
                             }
-                            assert!(map.contains_key(&i, &map.guard()));
+                            assert!(map.contains_key(&i, &map.guard().unwrap()));
                         }
                         seen
                     });
@@ -158,7 +158,7 @@ fn insert_overwrite_stress() {
                     }
                 }
                 for i in 0..seen.len() {
-                    seen[i].push(*map.pin().get(&i).unwrap());
+                    seen[i].push(*map.pin().unwrap().get(&i).unwrap());
                 }
 
                 // Ensure every insert operation was consistent.
@@ -200,9 +200,9 @@ fn update_stress() {
             let map = map();
 
             {
-                let guard = map.guard();
+                let guard = map.guard().unwrap();
                 for i in 0..ENTRIES {
-                    map.insert(i, 0, &guard);
+                    map.insert(i, 0, &guard).unwrap();
                 }
             }
 
@@ -215,15 +215,15 @@ fn update_stress() {
                         let entries = entries();
                         barrier.wait();
                         for i in entries {
-                            let guard = map.guard();
-                            let new = *map.update(i, |v| v + 1, &guard).unwrap();
+                            let guard = map.guard().unwrap();
+                            let new = *map.update(i, |v| v + 1, &guard).unwrap().unwrap();
                             assert!((0..=(threads * OPERATIONS)).contains(&new));
                         }
                     });
                 }
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..ENTRIES {
                 assert_eq!(*map.get(&i, &guard).unwrap(), threads * OPERATIONS);
             }
@@ -247,9 +247,9 @@ fn update_insert_stress() {
         let map = map();
 
         {
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..ENTRIES {
-                map.insert(i, 0, &guard);
+                map.insert(i, 0, &guard).unwrap();
             }
         }
 
@@ -262,9 +262,9 @@ fn update_insert_stress() {
                 for _ in 0..(threads - 1) {
                     s.spawn(|| {
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in 0..ENTRIES {
-                            let new = *map.update(i, |v| v + 1, &guard).unwrap();
+                            let new = *map.update(i, |v| v + 1, &guard).unwrap().unwrap();
                             assert!((0..=(threads * (t + 1))).contains(&new));
                         }
                     });
@@ -272,14 +272,14 @@ fn update_insert_stress() {
 
                 s.spawn(|| {
                     barrier.wait();
-                    let guard = map.guard();
+                    let guard = map.guard().unwrap();
                     for i in ENTRIES..(ENTRIES * 2) {
-                        map.insert(i, usize::MAX, &guard);
+                        map.insert(i, usize::MAX, &guard).unwrap();
                     }
                 });
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..ENTRIES {
                 assert_eq!(*map.get(&i, &guard).unwrap(), (threads - 1) * (t + 1));
             }
@@ -327,15 +327,15 @@ fn update_or_insert_stress() {
 
                     s.spawn(|| {
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in &entries[range] {
-                            map.update_or_insert(*i, |v| v + 1, 1, &guard);
+                            map.update_or_insert(*i, |v| v + 1, 1, &guard).unwrap();
                         }
                     });
                 }
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..ENTRIES {
                 assert_eq!(*map.get(&i, &guard).unwrap(), threads * OPERATIONS);
             }
@@ -382,9 +382,9 @@ fn remove_update_or_insert_stress() {
                     s.spawn(|| {
                         let entries = entries();
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in entries {
-                            map.update_or_insert(i, |v| v + 1, 1, &guard);
+                            map.update_or_insert(i, |v| v + 1, 1, &guard).unwrap();
                         }
                     });
                 }
@@ -393,11 +393,11 @@ fn remove_update_or_insert_stress() {
                     s.spawn(|| {
                         let entries = entries();
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
 
                         for i in entries {
-                            if let Some(&value) = map.remove(&i, &guard) {
-                                map.update_or_insert(i, |v| v + value, value, &guard);
+                            if let Some(&value) = map.remove(&i, &guard).unwrap() {
+                                map.update_or_insert(i, |v| v + value, value, &guard).unwrap();
                             }
                         }
                     });
@@ -405,14 +405,14 @@ fn remove_update_or_insert_stress() {
 
                 s.spawn(|| {
                     barrier.wait();
-                    let guard = map.guard();
+                    let guard = map.guard().unwrap();
                     for i in ENTRIES..(ENTRIES * OPERATIONS) {
-                        map.insert(i, usize::MAX, &guard);
+                        map.insert(i, usize::MAX, &guard).unwrap();
                     }
                 });
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             assert_eq!(map.len(), ENTRIES * OPERATIONS);
 
             for i in 0..ENTRIES {
@@ -463,9 +463,9 @@ fn conditional_remove_update_or_insert_stress() {
                     s.spawn(|| {
                         let entries = entries();
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in entries {
-                            map.update_or_insert(i, |v| v + 1, 1, &guard);
+                            map.update_or_insert(i, |v| v + 1, 1, &guard).unwrap();
                         }
                     });
                 }
@@ -474,7 +474,7 @@ fn conditional_remove_update_or_insert_stress() {
                     s.spawn(|| {
                         let entries = entries();
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
 
                         for i in entries {
                             let compute = |entry| match entry {
@@ -482,8 +482,8 @@ fn conditional_remove_update_or_insert_stress() {
                                 _ => Operation::Abort(()),
                             };
 
-                            if let Compute::Removed(_, &value) = map.compute(i, compute, &guard) {
-                                map.update_or_insert(i, |v| v + value, value, &guard);
+                            if let Compute::Removed(_, &value) = map.compute(i, compute, &guard).unwrap() {
+                                map.update_or_insert(i, |v| v + value, value, &guard).unwrap();
                             }
                         }
                     });
@@ -491,14 +491,14 @@ fn conditional_remove_update_or_insert_stress() {
 
                 s.spawn(|| {
                     barrier.wait();
-                    let guard = map.guard();
+                    let guard = map.guard().unwrap();
                     for i in ENTRIES..(ENTRIES * OPERATIONS) {
-                        map.insert(i, usize::MAX, &guard);
+                        map.insert(i, usize::MAX, &guard).unwrap();
                     }
                 });
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             assert_eq!(map.len(), ENTRIES * OPERATIONS);
 
             for i in 0..ENTRIES {
@@ -546,9 +546,9 @@ fn remove_if_update_or_insert_stress() {
                     s.spawn(|| {
                         let entries = entries();
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in entries {
-                            map.update_or_insert(i, |v| v + 1, 1, &guard);
+                            map.update_or_insert(i, |v| v + 1, 1, &guard).unwrap();
                         }
                     });
                 }
@@ -557,13 +557,13 @@ fn remove_if_update_or_insert_stress() {
                     s.spawn(|| {
                         let entries = entries();
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
 
                         for i in entries {
                             if let Ok(Some((_k, &value))) =
-                                map.remove_if(&i, |_k, v| v % 2 == 0, &guard)
+                                map.remove_if(&i, |_k, v| v % 2 == 0, &guard).unwrap()
                             {
-                                map.update_or_insert(i, |v| v + value, value, &guard);
+                                map.update_or_insert(i, |v| v + value, value, &guard).unwrap();
                             }
                         }
                     });
@@ -571,14 +571,14 @@ fn remove_if_update_or_insert_stress() {
 
                 s.spawn(|| {
                     barrier.wait();
-                    let guard = map.guard();
+                    let guard = map.guard().unwrap();
                     for i in ENTRIES..(ENTRIES * OPERATIONS) {
-                        map.insert(i, usize::MAX, &guard);
+                        map.insert(i, usize::MAX, &guard).unwrap();
                     }
                 });
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             assert_eq!(map.len(), ENTRIES * OPERATIONS);
 
             for i in 0..ENTRIES {
@@ -626,9 +626,9 @@ fn insert_remove_stress() {
                         let entries = entries();
                         barrier.wait();
 
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in entries {
-                            map.insert(i, i, &guard);
+                            map.insert(i, i, &guard).unwrap();
                         }
                     });
                 }
@@ -638,17 +638,17 @@ fn insert_remove_stress() {
                         let entries = entries();
                         barrier.wait();
 
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
                         for i in entries {
-                            if map.remove(&i, &guard).is_some() {
-                                map.insert(i, i, &guard);
+                            if map.remove(&i, &guard).unwrap().is_some() {
+                                map.insert(i, i, &guard).unwrap();
                             }
                         }
                     });
                 }
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             assert_eq!(map.len(), ENTRIES);
 
             for i in 0..ENTRIES {
@@ -676,9 +676,9 @@ fn remove_mixed_stress() {
             let map = map();
 
             {
-                let guard = map.guard();
+                let guard = map.guard().unwrap();
                 for i in 0..ENTRIES {
-                    map.insert(i, 0, &guard);
+                    map.insert(i, 0, &guard).unwrap();
                 }
             }
 
@@ -693,12 +693,12 @@ fn remove_mixed_stress() {
                         entries.shuffle(&mut rng);
 
                         barrier.wait();
-                        let guard = map.guard();
+                        let guard = map.guard().unwrap();
 
                         loop {
                             let mut empty = true;
                             for &i in entries.iter() {
-                                if map.update(i, |v| v + 1, &guard).is_some() {
+                                if map.update(i, |v| v + 1, &guard).unwrap().is_some() {
                                     empty = false;
                                 }
                             }
@@ -711,9 +711,9 @@ fn remove_mixed_stress() {
 
                 s.spawn(|| {
                     barrier.wait();
-                    let guard = map.guard();
+                    let guard = map.guard().unwrap();
                     for i in 0..ENTRIES {
-                        map.remove(&i, &guard);
+                        map.remove(&i, &guard).unwrap();
                     }
 
                     for i in 0..ENTRIES {
@@ -723,14 +723,14 @@ fn remove_mixed_stress() {
 
                 s.spawn(|| {
                     barrier.wait();
-                    let guard = map.guard();
+                    let guard = map.guard().unwrap();
                     for i in ENTRIES..(ENTRIES * 2) {
-                        map.insert(i, usize::MAX, &guard);
+                        map.insert(i, usize::MAX, &guard).unwrap();
                     }
                 });
             });
 
-            let guard = map.guard();
+            let guard = map.guard().unwrap();
             for i in 0..ENTRIES {
                 assert_eq!(map.get(&i, &guard), None);
             }
@@ -760,23 +760,23 @@ fn insert_remove_chunk_stress() {
             barrier.wait();
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().insert(i, i), None);
+                assert_eq!(map.pin().unwrap().insert(i, i).unwrap(), None);
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().get(&i), Some(&i));
+                assert_eq!(map.pin().unwrap().get(&i), Some(&i));
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().remove(&i), Some(&i));
+                assert_eq!(map.pin().unwrap().remove(&i).unwrap(), Some(&i));
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().get(&i), None);
+                assert_eq!(map.pin().unwrap().get(&i), None);
             }
 
             if !cfg!(papaya_stress) {
-                for (&k, &v) in map.pin().iter() {
+                for (&k, &v) in map.pin().unwrap().iter().unwrap() {
                     assert!(k < ENTRIES * threads);
                     assert!(v == k);
                 }
@@ -800,7 +800,7 @@ fn insert_remove_chunk_stress() {
             });
 
             if !cfg!(papaya_stress) {
-                let got: Vec<_> = map.pin().into_iter().map(|(&k, &v)| (k, v)).collect();
+                let got: Vec<_> = map.pin().unwrap().into_iter().map(|(&k, &v)| (k, v)).collect();
                 assert_eq!(got, []);
             }
 
@@ -825,35 +825,35 @@ fn mixed_chunk_stress() {
             barrier.wait();
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().insert(i, i + 1), None);
+                assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().get(&i), Some(&(i + 1)));
+                assert_eq!(map.pin().unwrap().get(&i), Some(&(i + 1)));
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().update(i, |i| i - 1), Some(&i));
+                assert_eq!(map.pin().unwrap().update(i, |i| i - 1).unwrap(), Some(&i));
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().remove(&i), Some(&i));
+                assert_eq!(map.pin().unwrap().remove(&i).unwrap(), Some(&i));
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().get(&i), None);
+                assert_eq!(map.pin().unwrap().get(&i), None);
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().insert(i, i + 1), None);
+                assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().get(&i), Some(&(i + 1)));
+                assert_eq!(map.pin().unwrap().get(&i), Some(&(i + 1)));
             }
 
             if !cfg!(papaya_stress) {
-                for (&k, &v) in map.pin().iter() {
+                for (&k, &v) in map.pin().unwrap().iter().unwrap() {
                     assert!(k < ENTRIES * threads);
                     assert!(v == k || v == k + 1);
                 }
@@ -878,7 +878,7 @@ fn mixed_chunk_stress() {
 
             if !cfg!(papaya_stress) {
                 let v: Vec<_> = (0..ENTRIES * threads).map(|i| (i, i + 1)).collect();
-                let mut got: Vec<_> = map.pin().iter().map(|(&k, &v)| (k, v)).collect();
+                let mut got: Vec<_> = map.pin().unwrap().iter().unwrap().map(|(&k, &v)| (k, v)).collect();
                 got.sort();
                 assert_eq!(v, got);
             }
@@ -907,21 +907,21 @@ fn mixed_entry_stress() {
 
             for i in chunk.clone() {
                 for _ in 0..OPERATIONS {
-                    assert_eq!(map.pin().insert(i, i + 1), None);
-                    assert_eq!(map.pin().get(&i), Some(&(i + 1)));
-                    assert_eq!(map.pin().update(i, |i| i + 1), Some(&(i + 2)));
-                    assert_eq!(map.pin().remove(&i), Some(&(i + 2)));
-                    assert_eq!(map.pin().get(&i), None);
-                    assert_eq!(map.pin().update(i, |i| i + 1), None);
+                    assert_eq!(map.pin().unwrap().insert(i, i + 1).unwrap(), None);
+                    assert_eq!(map.pin().unwrap().get(&i), Some(&(i + 1)));
+                    assert_eq!(map.pin().unwrap().update(i, |i| i + 1).unwrap(), Some(&(i + 2)));
+                    assert_eq!(map.pin().unwrap().remove(&i).unwrap(), Some(&(i + 2)));
+                    assert_eq!(map.pin().unwrap().get(&i), None);
+                    assert_eq!(map.pin().unwrap().update(i, |i| i + 1).unwrap(), None);
                 }
             }
 
             for i in chunk.clone() {
-                assert_eq!(map.pin().get(&i), None);
+                assert_eq!(map.pin().unwrap().get(&i), None);
             }
 
             if !cfg!(papaya_stress) {
-                for (&k, &v) in map.pin().iter() {
+                for (&k, &v) in map.pin().unwrap().iter().unwrap() {
                     assert!(k < ENTRIES * threads);
                     assert!(v == k + 1 || v == k + 2);
                 }
@@ -945,7 +945,7 @@ fn mixed_entry_stress() {
             });
 
             if !cfg!(papaya_stress) {
-                let got: Vec<_> = map.pin().iter().map(|(&k, &v)| (k, v)).collect();
+                let got: Vec<_> = map.pin().unwrap().iter().unwrap().map(|(&k, &v)| (k, v)).collect();
                 assert_eq!(got, []);
             }
             assert_eq!(map.len(), 0);
@@ -989,7 +989,7 @@ fn clear_stress() {
                         barrier.wait();
                         for _ in 0..ENTRIES {
                             let key = random();
-                            map.pin().insert(key, key);
+                            map.pin().unwrap().insert(key, key).unwrap();
                         }
                     });
                 }
@@ -997,14 +997,14 @@ fn clear_stress() {
                 s.spawn(|| {
                     barrier.wait();
                     for _ in 0..(threads * 20) {
-                        map.pin().clear();
+                        map.pin().unwrap().clear().unwrap();
                     }
                 });
             });
 
-            map.pin().clear();
+            map.pin().unwrap().clear().unwrap();
             assert_eq!(map.len(), 0);
-            assert_eq!(map.pin().iter().count(), 0);
+            assert_eq!(map.pin().unwrap().iter().unwrap().count(), 0);
         }
     });
 }
@@ -1042,8 +1042,8 @@ fn retain_stress() {
                         barrier.wait();
                         for _ in 0..ENTRIES {
                             let key = random();
-                            map.insert(key, key, &map.guard());
-                            assert!(map.contains_key(&key, &map.guard()));
+                            map.insert(key, key, &map.guard().unwrap()).unwrap();
+                            assert!(map.contains_key(&key, &map.guard().unwrap()));
                         }
                     });
                 }
@@ -1051,16 +1051,19 @@ fn retain_stress() {
                 s.spawn(|| {
                     barrier.wait();
                     for _ in 0..(threads * 20) {
-                        map.pin().retain(|k, v| {
-                            assert_eq!(k, v);
-                            true
-                        });
+                        map.pin()
+                            .unwrap()
+                            .retain(|k, v| {
+                                assert_eq!(k, v);
+                                true
+                            })
+                            .unwrap();
                     }
                 });
             });
 
             assert_eq!(map.len(), ENTRIES * (threads - 1));
-            assert_eq!(map.pin().iter().count(), ENTRIES * (threads - 1));
+            assert_eq!(map.pin().unwrap().iter().unwrap().count(), ENTRIES * (threads - 1));
         }
     });
 }
@@ -1125,7 +1128,7 @@ fn everything() {
     {
         let mut sum = 0;
         let iters = 4;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for _ in 0..iters {
             for key in keys {
                 if map.get(key, &guard).is_some() {
@@ -1141,9 +1144,9 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Ord + std::fmt::Display,
     {
         let mut sum = 0;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for key in keys {
-            if map.remove(key, &guard).is_some() {
+            if map.remove(key, &guard).unwrap().is_some() {
                 sum += 1;
             }
         }
@@ -1155,9 +1158,9 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Ord,
     {
         let mut sum = 0;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..keys.len() {
-            if map.insert(keys[i], 0, &guard).is_none() {
+            if map.insert(keys[i], 0, &guard).unwrap().is_none() {
                 sum += 1;
             }
         }
@@ -1169,7 +1172,7 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Ord,
     {
         let mut sum = 0;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..keys.len() {
             if map.contains_key(&keys[i], &guard) {
                 sum += 1;
@@ -1183,10 +1186,10 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Ord,
     {
         let mut sum = 0;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         let mut i = keys.len() as isize - 2;
         while i >= 0 {
-            if map.remove(&keys[i as usize], &guard).is_some() {
+            if map.remove(&keys[i as usize], &guard).unwrap().is_some() {
                 sum += 1;
             }
             i -= 2;
@@ -1200,7 +1203,7 @@ fn everything() {
         V: Sync + Send,
     {
         let mut sum = 0;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..expect {
             if map.get(&keys1[i], &guard).is_some() {
                 sum += 1;
@@ -1217,7 +1220,7 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Ord,
     {
         let mut sum = 0;
-        let guard = map.guard();
+        let guard = map.guard().unwrap();
         for i in 0..k1.len() {
             if map.contains_key(&k1[i], &guard) {
                 sum += 1;
@@ -1234,8 +1237,8 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Eq,
     {
         let mut sum = 0;
-        let guard = map.guard();
-        for _ in map.keys(&guard) {
+        let guard = map.guard().unwrap();
+        for _ in map.keys(&guard).unwrap() {
             sum += 1;
         }
         assert_eq!(sum, expect);
@@ -1246,8 +1249,8 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Eq,
     {
         let mut sum = 0;
-        let guard = map.guard();
-        for _ in map.values(&guard) {
+        let guard = map.guard().unwrap();
+        for _ in map.values(&guard).unwrap() {
             sum += 1;
         }
         assert_eq!(sum, expect);
@@ -1258,8 +1261,8 @@ fn everything() {
         K: Sync + Send + Copy + Hash + Eq,
     {
         let mut sum = 0;
-        let guard = map.guard();
-        for _ in map.iter(&guard) {
+        let guard = map.guard().unwrap();
+        for _ in map.iter(&guard).unwrap() {
             sum += 1;
         }
         assert_eq!(sum, expect);

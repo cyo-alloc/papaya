@@ -9,23 +9,24 @@ use hdrhistogram::{Histogram, SyncHistogram};
 
 fn main() {
     println!("=== papaya (incremental) ===");
-    p99_insert(papaya::HashMap::new(), |map, i| {
-        map.pin().insert(i, ());
+    p99_insert(papaya::HashMap::new().unwrap(), |map, i| {
+        map.pin().unwrap().insert(i, ()).unwrap();
     });
-    p99_concurrent_insert("papaya", papaya::HashMap::new(), |map, i| {
-        map.pin().insert(i, ());
+    p99_concurrent_insert("papaya", papaya::HashMap::new().unwrap(), |map, i| {
+        map.pin().unwrap().insert(i, ()).unwrap();
     });
 
     println!("=== papaya (blocking) ===");
     let map = papaya::HashMap::builder()
         .resize_mode(papaya::ResizeMode::Blocking)
-        .build();
+        .build()
+        .unwrap();
 
     p99_insert(map.clone(), |map, i| {
-        map.pin().insert(i, ());
+        map.pin().unwrap().insert(i, ()).unwrap();
     });
     p99_concurrent_insert("papaya-blocking", map, |map, i| {
-        map.pin().insert(i, ());
+        map.pin().unwrap().insert(i, ()).unwrap();
     });
 
     println!("=== dashmap ===");

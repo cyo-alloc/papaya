@@ -17,15 +17,15 @@ fn new() {
 fn clear() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
+        let guard = set.guard().unwrap();
         {
-            set.insert(0, &guard);
-            set.insert(1, &guard);
-            set.insert(2, &guard);
-            set.insert(3, &guard);
-            set.insert(4, &guard);
+            set.insert(0, &guard).unwrap();
+            set.insert(1, &guard).unwrap();
+            set.insert(2, &guard).unwrap();
+            set.insert(3, &guard).unwrap();
+            set.insert(4, &guard).unwrap();
         }
-        set.clear(&guard);
+        set.clear(&guard).unwrap();
         assert!(set.is_empty());
     });
 }
@@ -34,9 +34,9 @@ fn clear() {
 fn insert() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
-        assert_eq!(set.insert(42, &guard), true);
-        assert_eq!(set.insert(42, &guard), false);
+        let guard = set.guard().unwrap();
+        assert_eq!(set.insert(42, &guard).unwrap(), true);
+        assert_eq!(set.insert(42, &guard).unwrap(), false);
         assert_eq!(set.len(), 1);
     });
 }
@@ -45,7 +45,7 @@ fn insert() {
 fn get_empty() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
+        let guard = set.guard().unwrap();
         let e = set.get(&42, &guard);
         assert!(e.is_none());
     });
@@ -55,8 +55,8 @@ fn get_empty() {
 fn remove_empty() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
-        assert_eq!(set.remove(&42, &guard), false);
+        let guard = set.guard().unwrap();
+        assert_eq!(set.remove(&42, &guard).unwrap(), false);
     });
 }
 
@@ -64,9 +64,9 @@ fn remove_empty() {
 fn insert_and_remove() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
-        assert!(set.insert(42, &guard));
-        assert!(set.remove(&42, &guard));
+        let guard = set.guard().unwrap();
+        assert!(set.insert(42, &guard).unwrap());
+        assert!(set.remove(&42, &guard).unwrap());
         assert!(set.get(&42, &guard).is_none());
     });
 }
@@ -75,10 +75,10 @@ fn insert_and_remove() {
 fn insert_and_get() {
     with_set::<usize>(|set| {
         let set = set();
-        set.insert(42, &set.guard());
+        set.insert(42, &set.guard().unwrap()).unwrap();
 
         {
-            let guard = set.guard();
+            let guard = set.guard().unwrap();
             let e = set.get(&42, &guard).unwrap();
             assert_eq!(e, &42);
         }
@@ -89,11 +89,11 @@ fn insert_and_get() {
 fn reinsert() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
-        assert!(set.insert(42, &guard));
-        assert!(!set.insert(42, &guard));
+        let guard = set.guard().unwrap();
+        assert!(set.insert(42, &guard).unwrap());
+        assert!(!set.insert(42, &guard).unwrap());
         {
-            let guard = set.guard();
+            let guard = set.guard().unwrap();
             let e = set.get(&42, &guard).unwrap();
             assert_eq!(e, &42);
         }
@@ -109,20 +109,20 @@ fn concurrent_insert() {
         let set1 = set.clone();
         let t1 = std::thread::spawn(move || {
             for i in 0..64 {
-                set1.insert(i, &set1.guard());
+                set1.insert(i, &set1.guard().unwrap()).unwrap();
             }
         });
         let set2 = set.clone();
         let t2 = std::thread::spawn(move || {
             for i in 0..64 {
-                set2.insert(i, &set2.guard());
+                set2.insert(i, &set2.guard().unwrap()).unwrap();
             }
         });
 
         t1.join().unwrap();
         t2.join().unwrap();
 
-        let guard = set.guard();
+        let guard = set.guard().unwrap();
         for i in 0..64 {
             let v = set.get(&i, &guard).unwrap();
             assert!(v == &i);
@@ -137,24 +137,24 @@ fn concurrent_remove() {
         let set = Arc::new(set);
 
         {
-            let guard = set.guard();
+            let guard = set.guard().unwrap();
             for i in 0..64 {
-                set.insert(i, &guard);
+                set.insert(i, &guard).unwrap();
             }
         }
 
         let set1 = set.clone();
         let t1 = std::thread::spawn(move || {
-            let guard = set1.guard();
+            let guard = set1.guard().unwrap();
             for i in 0..64 {
-                set1.remove(&i, &guard);
+                set1.remove(&i, &guard).unwrap();
             }
         });
         let set2 = set.clone();
         let t2 = std::thread::spawn(move || {
-            let guard = set2.guard();
+            let guard = set2.guard().unwrap();
             for i in 0..64 {
-                set2.remove(&i, &guard);
+                set2.remove(&i, &guard).unwrap();
             }
         });
 
@@ -162,7 +162,7 @@ fn concurrent_remove() {
         t2.join().unwrap();
 
         // after joining the threads, the set should be empty
-        let guard = set.guard();
+        let guard = set.guard().unwrap();
         for i in 0..64 {
             assert!(set.get(&i, &guard).is_none());
         }
@@ -181,25 +181,25 @@ fn concurrent_resize_and_get() {
         let set = Arc::new(set);
 
         {
-            let guard = set.guard();
+            let guard = set.guard().unwrap();
             for i in 0..1024 {
-                set.insert(i, &guard);
+                set.insert(i, &guard).unwrap();
             }
         }
 
         let set1 = set.clone();
         // t1 is using reserve to trigger a bunch of resizes
         let t1 = std::thread::spawn(move || {
-            let guard = set1.guard();
+            let guard = set1.guard().unwrap();
             // there should be 2 ** 10 capacity already, so trigger additional resizes
             for power in 11..16 {
-                set1.reserve(1 << power, &guard);
+                set1.reserve(1 << power, &guard).unwrap();
             }
         });
         let set2 = set.clone();
         // t2 is retrieving existing keys a lot, attempting to encounter a BinEntry::Moved
         let t2 = std::thread::spawn(move || {
-            let guard = set2.guard();
+            let guard = set2.guard().unwrap();
             for _ in 0..32 {
                 for i in 0..1024 {
                     let v = set2.get(&i, &guard).unwrap();
@@ -213,7 +213,7 @@ fn concurrent_resize_and_get() {
 
         // make sure all the entries still exist after all the resizes
         {
-            let guard = set.guard();
+            let guard = set.guard().unwrap();
 
             for i in 0..1024 {
                 let v = set.get(&i, &guard).unwrap();
@@ -229,7 +229,7 @@ fn current_kv_dropped() {
 
     with_set::<Arc<usize>>(|set| {
         let set = set();
-        set.insert(dropped1.clone(), &set.guard());
+        set.insert(dropped1.clone(), &set.guard().unwrap()).unwrap();
         assert_eq!(Arc::strong_count(&dropped1), 2);
 
         drop(set);
@@ -258,15 +258,15 @@ fn different_size_sets_not_equal() {
         with_set::<usize>(|set2| {
             let set2 = set2();
             {
-                let guard1 = set1.guard();
-                let guard2 = set2.guard();
+                let guard1 = set1.guard().unwrap();
+                let guard2 = set2.guard().unwrap();
 
-                set1.insert(1, &guard1);
-                set1.insert(2, &guard1);
-                set1.insert(3, &guard1);
+                set1.insert(1, &guard1).unwrap();
+                set1.insert(2, &guard1).unwrap();
+                set1.insert(3, &guard1).unwrap();
 
-                set2.insert(1, &guard2);
-                set2.insert(2, &guard2);
+                set2.insert(1, &guard2).unwrap();
+                set2.insert(2, &guard2).unwrap();
             }
 
             assert_ne!(set1, set2);
@@ -282,8 +282,8 @@ fn same_values_equal() {
         with_set::<usize>(|set2| {
             let set2 = set2();
             {
-                set1.pin().insert(1);
-                set2.pin().insert(1);
+                set1.pin().unwrap().insert(1).unwrap();
+                set2.pin().unwrap().insert(1).unwrap();
             }
 
             assert_eq!(set1, set2);
@@ -299,8 +299,8 @@ fn different_values_not_equal() {
         with_set::<usize>(|set2| {
             let set2 = set2();
             {
-                set1.pin().insert(1);
-                set2.pin().insert(2);
+                set1.pin().unwrap().insert(1).unwrap();
+                set2.pin().unwrap().insert(2).unwrap();
             }
 
             assert_ne!(set1, set2);
@@ -325,14 +325,14 @@ fn clone_set_empty() {
 fn clone_set_filled() {
     with_set::<&'static str>(|set| {
         let set = set();
-        set.insert("FooKey", &set.guard());
-        set.insert("BarKey", &set.guard());
+        set.insert("FooKey", &set.guard().unwrap()).unwrap();
+        set.insert("BarKey", &set.guard().unwrap()).unwrap();
         let cloned_set = set.clone();
         assert_eq!(set.len(), cloned_set.len());
         assert_eq!(&set, &cloned_set);
 
         // test that we are not setting the same tables
-        set.insert("NewItem", &set.guard());
+        set.insert("NewItem", &set.guard().unwrap()).unwrap();
         assert_ne!(&set, &cloned_set);
     });
 }
@@ -341,8 +341,8 @@ fn clone_set_filled() {
 fn default() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
-        set.insert(42, &guard);
+        let guard = set.guard().unwrap();
+        set.insert(42, &guard).unwrap();
 
         assert_eq!(set.get(&42, &guard), Some(&42));
     });
@@ -352,9 +352,9 @@ fn default() {
 fn debug() {
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
-        set.insert(42, &guard);
-        set.insert(16, &guard);
+        let guard = set.guard().unwrap();
+        set.insert(42, &guard).unwrap();
+        set.insert(16, &guard).unwrap();
 
         let formatted = format!("{:?}", set);
 
@@ -370,14 +370,14 @@ fn extend() {
 
     with_set::<usize>(|set| {
         let set = set();
-        let guard = set.guard();
+        let guard = set.guard().unwrap();
 
         let mut entries: Vec<usize> = vec![42, 16, 38];
         entries.sort_unstable();
 
         (&set).extend(entries.clone().into_iter());
 
-        let mut collected: Vec<usize> = set.iter(&guard).map(|key| *key).collect();
+        let mut collected: Vec<usize> = set.iter(&guard).unwrap().map(|key| *key).collect();
         collected.sort_unstable();
 
         assert_eq!(entries, collected);
@@ -397,8 +397,8 @@ fn extend_ref() {
 
         (&set).extend(entries.clone().into_iter());
 
-        let guard = set.guard();
-        let mut collected: Vec<&usize> = set.iter(&guard).collect();
+        let guard = set.guard().unwrap();
+        let mut collected: Vec<&usize> = set.iter(&guard).unwrap().collect();
         collected.sort();
 
         assert_eq!(entries, collected);
@@ -421,9 +421,9 @@ fn from_iter_repeated() {
 
     let entries = vec![0, 0, 0];
     let set: HashSet<_> = HashSet::from_iter(entries.into_iter());
-    let set = set.pin();
+    let set = set.pin().unwrap();
     assert_eq!(set.len(), 1);
-    assert_eq!(set.iter().collect::<Vec<_>>(), vec![&0])
+    assert_eq!(set.iter().unwrap().collect::<Vec<_>>(), vec![&0])
 }
 
 #[test]
@@ -432,7 +432,7 @@ fn len() {
         let set = set();
         let len = if cfg!(miri) { 100 } else { 10_000 };
         for i in 0..len {
-            set.pin().insert(i);
+            set.pin().unwrap().insert(i).unwrap();
         }
         assert_eq!(set.len(), len);
     });
@@ -448,11 +448,11 @@ fn iter() {
         let set = set();
         let len = if cfg!(miri) { 100 } else { 10_000 };
         for i in 0..len {
-            assert_eq!(set.pin().insert(i), true);
+            assert_eq!(set.pin().unwrap().insert(i).unwrap(), true);
         }
 
         let v: Vec<_> = (0..len).collect();
-        let mut got: Vec<_> = set.pin().iter().map(|&k| k).collect();
+        let mut got: Vec<_> = set.pin().unwrap().iter().unwrap().map(|&k| k).collect();
         got.sort();
         assert_eq!(v, got);
     });
@@ -462,7 +462,7 @@ fn iter() {
 fn retain_empty() {
     with_set::<usize>(|set| {
         let set = set();
-        set.pin().retain(|_| false);
+        set.pin().unwrap().retain(|_| false).unwrap();
         assert_eq!(set.len(), 0);
     });
 }
@@ -472,9 +472,9 @@ fn retain_all_false() {
     with_set::<usize>(|set| {
         let set = set();
         for i in 0..10 {
-            set.pin().insert(i);
+            set.pin().unwrap().insert(i).unwrap();
         }
-        set.pin().retain(|_| false);
+        set.pin().unwrap().retain(|_| false).unwrap();
         assert_eq!(set.len(), 0);
     });
 }
@@ -484,9 +484,9 @@ fn retain_all_true() {
     with_set::<usize>(|set| {
         let set = set();
         for i in 0..10 {
-            set.pin().insert(i);
+            set.pin().unwrap().insert(i).unwrap();
         }
-        set.pin().retain(|_| true);
+        set.pin().unwrap().retain(|_| true).unwrap();
         assert_eq!(set.len(), 10);
     });
 }
@@ -496,11 +496,11 @@ fn retain_some() {
     with_set::<usize>(|set| {
         let set = set();
         for i in 0..10 {
-            set.pin().insert(i);
+            set.pin().unwrap().insert(i).unwrap();
         }
-        set.pin().retain(|&k| k >= 5);
+        set.pin().unwrap().retain(|&k| k >= 5).unwrap();
         assert_eq!(set.len(), 5);
-        let mut got: Vec<_> = set.pin().iter().copied().collect();
+        let mut got: Vec<_> = set.pin().unwrap().iter().unwrap().copied().collect();
         got.sort();
         assert_eq!(got, [5, 6, 7, 8, 9]);
     });
@@ -511,46 +511,46 @@ fn mixed() {
     const LEN: usize = if cfg!(miri) { 48 } else { 1024 };
     with_set::<usize>(|set| {
         let set = set();
-        assert!(set.pin().get(&100).is_none());
-        set.pin().insert(100);
-        assert_eq!(set.pin().get(&100), Some(&100));
+        assert!(set.pin().unwrap().get(&100).is_none());
+        set.pin().unwrap().insert(100).unwrap();
+        assert_eq!(set.pin().unwrap().get(&100), Some(&100));
 
-        assert!(set.pin().get(&200).is_none());
-        set.pin().insert(200);
-        assert_eq!(set.pin().get(&200), Some(&200));
+        assert!(set.pin().unwrap().get(&200).is_none());
+        set.pin().unwrap().insert(200).unwrap();
+        assert_eq!(set.pin().unwrap().get(&200), Some(&200));
 
-        assert!(set.pin().get(&300).is_none());
+        assert!(set.pin().unwrap().get(&300).is_none());
 
-        assert_eq!(set.pin().remove(&100), true);
-        assert_eq!(set.pin().remove(&200), true);
-        assert_eq!(set.pin().remove(&300), false);
+        assert_eq!(set.pin().unwrap().remove(&100).unwrap(), true);
+        assert_eq!(set.pin().unwrap().remove(&200).unwrap(), true);
+        assert_eq!(set.pin().unwrap().remove(&300).unwrap(), false);
 
-        assert!(set.pin().get(&100).is_none());
-        assert!(set.pin().get(&200).is_none());
-        assert!(set.pin().get(&300).is_none());
+        assert!(set.pin().unwrap().get(&100).is_none());
+        assert!(set.pin().unwrap().get(&200).is_none());
+        assert!(set.pin().unwrap().get(&300).is_none());
 
         for i in 0..LEN {
-            assert_eq!(set.pin().insert(i), true);
+            assert_eq!(set.pin().unwrap().insert(i).unwrap(), true);
         }
 
         for i in 0..LEN {
-            assert_eq!(set.pin().get(&i), Some(&i));
+            assert_eq!(set.pin().unwrap().get(&i), Some(&i));
         }
 
         for i in 0..LEN {
-            assert_eq!(set.pin().remove(&i), true);
+            assert_eq!(set.pin().unwrap().remove(&i).unwrap(), true);
         }
 
         for i in 0..LEN {
-            assert_eq!(set.pin().get(&i), None);
+            assert_eq!(set.pin().unwrap().get(&i), None);
         }
 
         for i in 0..(LEN * 2) {
-            assert_eq!(set.pin().insert(i), true);
+            assert_eq!(set.pin().unwrap().insert(i).unwrap(), true);
         }
 
         for i in 0..(LEN * 2) {
-            assert_eq!(set.pin().get(&i), Some(&i));
+            assert_eq!(set.pin().unwrap().get(&i), Some(&i));
         }
     });
 }
@@ -564,9 +564,9 @@ mod hasher {
 
         with_set::<i32>(|set| {
             let set = set();
-            let guard = set.guard();
+            let guard = set.guard().unwrap();
             for i in range.clone() {
-                set.insert(i, &guard);
+                set.insert(i, &guard).unwrap();
             }
 
             assert!(!set.contains(&i32::min_value(), &guard));

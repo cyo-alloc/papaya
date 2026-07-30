@@ -8,6 +8,7 @@
 //! - Extremely scalable, low-latency reads (see [performance](#performance)).
 //! - Predictable latency across all operations.
 //! - Efficient memory usage, with garbage collection powered by [`seize`].
+//! - Support for [custom allocators](#custom-allocators), with no aborts on allocation failure.
 //!
 //! # Overview
 //!
@@ -18,6 +19,8 @@
 //! - [Atomic Operations](#atomic-operations) shows how to perform dynamic operations atomically.
 //! - [Async Support](#async-support) shows how to use the map in an async context.
 //! - [Advanced Lifetimes](#advanced-lifetimes) explains how to use guards when working with nested types.
+//! - [Custom Allocators](#custom-allocators) shows how to control where the map allocates.
+//! - [Allocation Failure](#allocation-failure) explains how allocation failure is reported.
 //! - [Performance](#performance) provides details of expected performance characteristics.
 //!
 //! # Usage
@@ -28,13 +31,13 @@
 //! use papaya::HashMap;
 //!
 //! // Create a map.
-//! let map = HashMap::new();
+//! let map = HashMap::new().unwrap();
 //!
 //! // Pin the map.
-//! let map = map.pin();
+//! let map = map.pin().unwrap();
 //!
 //! // Use the map as normal.
-//! map.insert('A', 1);
+//! map.insert('A', 1).unwrap();
 //! assert_eq!(map.get(&'A'), Some(&1));
 //! assert_eq!(map.len(), 1);
 //! ```
@@ -45,27 +48,27 @@
 //! use papaya::HashMap;
 //!
 //! // Use a map from multiple threads.
-//! let map = HashMap::new();
+//! let map = HashMap::new().unwrap();
 //! std::thread::scope(|s| {
 //!     // Insert some values.
 //!     s.spawn(|| {
-//!         let map = map.pin();
+//!         let map = map.pin().unwrap();
 //!         for i in 'A'..='Z' {
-//!             map.insert(i, 1);
+//!             map.insert(i, 1).unwrap();
 //!         }
 //!     });
 //!
 //!     // Remove the values.
 //!     s.spawn(|| {
-//!         let map = map.pin();
+//!         let map = map.pin().unwrap();
 //!         for i in 'A'..='Z' {
-//!             map.remove(&i);
+//!             map.remove(&i).unwrap();
 //!         }
 //!     });
 //!
 //!     // Read the values.
 //!     s.spawn(|| {
-//!         for (key, value) in map.pin().iter() {
+//!         for (key, value) in map.pin().unwrap().iter().unwrap() {
 //!             println!("{key}: {value}");
 //!         }
 //!     });
@@ -87,9 +90,9 @@
 //! As mentioned above, `papaya` does not support locking keys to prevent access, which makes performing complex operations more challenging. Instead, `papaya` exposes a number of atomic operations. The most basic of these is [`HashMap::update`], which can be used to update an existing value in the map using a closure:
 //!
 //! ```rust
-//! let map = papaya::HashMap::new();
-//! map.pin().insert("poneyland", 42);
-//! assert_eq!(map.pin().update("poneyland", |e| e + 1), Some(&43));
+//! let map = papaya::HashMap::new().unwrap();
+//! map.pin().unwrap().insert("poneyland", 42).unwrap();
+//! assert_eq!(map.pin().unwrap().update("poneyland", |e| e + 1).unwrap(), Some(&43));
 //! ```
 //!
 //! Note that in the event that the entry is concurrently modified during an `update`, the closure may be called multiple times to retry the operation. For this reason, update operations are intended to be quick and *pure*, as they may be retried or internally memoized.
@@ -121,10 +124,10 @@
 //! ```rust
 //! use papaya::HashMap;
 //!
-//! let map = HashMap::new();
+//! let map = HashMap::new().unwrap();
 //! // Insert `poneyland` with the value `42` if it doesn't exist,
 //! // otherwise increment it's value.
-//! map.pin().update_or_insert("poneyland", |e| e + 1, 42);
+//! map.pin().unwrap().update_or_insert("poneyland", |e| e + 1, 42).unwrap();
 //! ```
 //!
 //! Atomic operations are extremely powerful but also easy to misuse. They may be less efficient than update mechanisms tailored for the specific type of data in the map. For example, concurrent counters should avoid using `update` and instead use `AtomicUsize`. Entries that are frequently modified may also benefit from fine-grained locking.
@@ -142,7 +145,7 @@
 //! async fn run(map: Arc<HashMap<i32, String>>) {
 //!     tokio::spawn(async move {
 //!         // Pin the map with an owned guard.
-//!         let map = map.pin_owned();
+//!         let map = map.pin_owned().unwrap();
 //!
 //!         // Hold references across await points.
 //!         let value = map.get(&37);
@@ -160,7 +163,7 @@
 //!
 //! async fn run(map: Arc<HashMap<i32, String>>) {
 //!     tokio::spawn(async move {
-//!         for (key, value) in map.pin_owned().iter() {
+//!         for (key, value) in map.pin_owned().unwrap().iter().unwrap() {
 //!             tokio::fs::write("db.txt", format!("{key}: {value}\n")).await;
 //!         }
 //!     });
@@ -179,7 +182,7 @@
 //! impl Metrics {
 //!     pub fn get(&self, name: &str) -> Option<&[u64]> {
 //!         // error[E0515]: cannot return value referencing temporary value
-//!         Some(self.map.pin().get(name)?.as_slice())
+//!         Some(self.map.pin().unwrap().get(name)?.as_slice())
 //!     }
 //! }
 //! ```
@@ -195,7 +198,7 @@
 //!
 //! impl Metrics {
 //!     pub fn guard(&self) -> impl Guard + '_ {
-//!         self.map.guard()
+//!         self.map.guard().unwrap()
 //!     }
 //!
 //!     pub fn get<'guard>(&self, name: &str, guard: &'guard impl Guard) -> Option<&'guard [u64]> {
@@ -205,6 +208,69 @@
 //! ```
 //!
 //! The `Guard` trait supports both local and owned guards. Note the `'guard` lifetime that ties the guard to the returned reference. No wrapper types or guard mapping is necessary.
+//!
+//! # Custom Allocators
+//!
+//! Every table, entry, and internal allocation made by a [`HashMap`] or [`HashSet`] goes through
+//! an [`Allocator`], which can be provided with [`HashMapBuilder::allocator`] or one of the `*_in`
+//! constructors:
+//!
+//! ```rust
+//! use papaya::{Global, HashMap};
+//!
+//! let map: HashMap<&str, i32, _, _> = HashMap::new_in(Global).unwrap();
+//! map.pin().unwrap().insert("a", 1).unwrap();
+//! ```
+//!
+//! The default allocator is [`Global`], which forwards to the allocator registered with
+//! `#[global_allocator]`. [`Allocator`] and [`Global`] are re-exports of the equivalent types
+//! from the [`allocator-api2`] crate, so allocators from across the ecosystem can be used
+//! directly. Note that a copy of the allocator is stored inline in every entry and table
+//! allocation, as they are freed by the garbage collector without access to the map. This is
+//! free for zero-sized allocators, such as [`Global`].
+//!
+//! The garbage collector allocates through the same allocator, so *all* memory used by a map,
+//! including the memory used to track retired entries, comes from it.
+//!
+//! [`allocator-api2`]: https://docs.rs/allocator-api2
+//!
+//! # Allocation Failure
+//!
+//! `papaya` never aborts on allocation failure. Every operation that may allocate returns
+//! [`AllocError`](crate::alloc::AllocError), and the map is left unchanged on failure:
+//!
+//! ```rust
+//! use papaya::HashMap;
+//!
+//! # fn main() -> Result<(), papaya::alloc::AllocError> {
+//! let map = HashMap::new()?;
+//! let map = map.pin()?;
+//!
+//! map.insert("a", 1)?;
+//! assert_eq!(map.get("a"), Some(&1));
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Reads never allocate, so [`get`](HashMap::get), [`contains_key`](HashMap::contains_key),
+//! and [`len`](HashMap::len) are infallible. Everything else — including
+//! [`pin`](HashMap::pin) and [`guard`](HashMap::guard), which allocate thread-local state for
+//! the garbage collector — returns a `Result`.
+//!
+//! There are two caveats.
+//!
+//! **Removals may leak.** Removing an entry always succeeds, but *reclaiming* it requires the
+//! collector to track the retirement, which may allocate. If that fails, the entry is removed
+//! from the map as usual and every observer sees it gone, but its memory is never freed and its
+//! destructor never runs, leaking whatever the key and value transitively own. This is counted
+//! by [`HashMap::leaked`], which is otherwise always zero.
+//!
+//! **Panics.** The inherent API is fully fallible, but the standard library traits that cannot
+//! report an error — `Default`, `Clone`, `FromIterator`, `Extend`, `IntoIterator`, `Debug`, and
+//! `PartialEq` — panic if an allocation fails. A resize that runs out of memory partway through
+//! also cannot complete, in which case operations that need a completed resize
+//! ([`iter`](HashMap::iter), [`clear`](HashMap::clear), [`retain`](HashMap::retain)) return an
+//! error rather than blocking forever; the map itself remains correct and readable.
 //!
 //! # Performance
 //!
@@ -231,9 +297,12 @@ mod map;
 mod raw;
 mod set;
 
+pub mod alloc;
+
 #[cfg(feature = "serde")]
 mod serde_impls;
 
+pub use alloc::{Allocator, Global};
 pub use equivalent::Equivalent;
 pub use map::{
     Compute, HashMap, HashMapBuilder, HashMapRef, Iter, Keys, OccupiedError, Operation, ResizeMode,

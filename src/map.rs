@@ -1,3 +1,4 @@
+use crate::alloc::{AllocError, Allocator, Global};
 use crate::raw::utils::MapGuard;
 use crate::raw::{self, InsertResult};
 use crate::Equivalent;
@@ -13,14 +14,24 @@ use std::marker::PhantomData;
 /// Most hash table operations require a [`Guard`](crate::Guard), which can be acquired through
 /// [`HashMap::guard`] or using the [`HashMap::pin`] API. See the [crate-level documentation](crate#usage)
 /// for details.
-pub struct HashMap<K, V, S = RandomState> {
-    raw: raw::HashMap<K, V, S>,
+pub struct HashMap<K, V, S = RandomState, A = Global>
+where
+    A: Allocator + Clone,
+{
+    raw: raw::HashMap<K, V, S, A>,
 }
 
 // Safety: `HashMap` acts as a single-threaded collection on a single thread.
 // References to keys and values cannot outlive the map's lifetime on a given
 // thread.
-unsafe impl<K: Send, V: Send, S: Send> Send for HashMap<K, V, S> {}
+unsafe impl<K, V, S, A> Send for HashMap<K, V, S, A>
+where
+    K: Send,
+    V: Send,
+    S: Send,
+    A: Allocator + Clone + Send,
+{
+}
 
 // Safety: We only ever hand out `&{K, V}` through shared references to the map,
 // and never `&mut {K, V}` except through synchronized memory reclamation.
@@ -33,7 +44,18 @@ unsafe impl<K: Send, V: Send, S: Send> Send for HashMap<K, V, S> {}
 // so multiple threads cannot be involved in reclamation without sharing the
 // `HashMap` itself. If this was not true, we would require stricter bounds
 // on `HashMap` operations themselves.
-unsafe impl<K: Send + Sync, V: Send + Sync, S: Sync> Sync for HashMap<K, V, S> {}
+//
+// Note that the allocator must be `Send` for the same reason as keys and values,
+// as a copy of it is stored in every entry allocation, which may be freed on a
+// different thread.
+unsafe impl<K, V, S, A> Sync for HashMap<K, V, S, A>
+where
+    K: Send + Sync,
+    V: Send + Sync,
+    S: Sync,
+    A: Allocator + Clone + Send + Sync,
+{
+}
 
 /// A builder for a [`HashMap`].
 ///
@@ -52,19 +74,20 @@ unsafe impl<K: Send + Sync, V: Send + Sync, S: Sync> Sync for HashMap<K, V, S> {
 ///     // Set the resize mode.
 ///     .resize_mode(ResizeMode::Blocking)
 ///     // Set a custom garbage collector.
-///     .collector(Collector::new().batch_size(128))
+///     .collector(Collector::new().unwrap().batch_size(128))
 ///     // Construct the hash map.
-///     .build();
+///     .build().unwrap();
 /// ```
-pub struct HashMapBuilder<K, V, S = RandomState> {
+pub struct HashMapBuilder<K, V, S = RandomState, A = Global> {
     hasher: S,
     capacity: usize,
-    collector: Collector,
+    collector: Option<Collector>,
     resize_mode: ResizeMode,
+    allocator: A,
     _kv: PhantomData<(K, V)>,
 }
 
-impl<K, V> HashMapBuilder<K, V> {
+impl<K, V, S, A> HashMapBuilder<K, V, S, A> {
     /// Set the hash builder used to hash keys.
     ///
     /// Warning: `hash_builder` is normally randomly generated, and is designed
@@ -74,9 +97,26 @@ impl<K, V> HashMapBuilder<K, V> {
     ///
     /// The `hash_builder` passed should implement the [`BuildHasher`] trait for
     /// the HashMap to be useful, see its documentation for details.
-    pub fn hasher<S>(self, hasher: S) -> HashMapBuilder<K, V, S> {
+    pub fn hasher<S2>(self, hasher: S2) -> HashMapBuilder<K, V, S2, A> {
         HashMapBuilder {
             hasher,
+            capacity: self.capacity,
+            collector: self.collector,
+            resize_mode: self.resize_mode,
+            allocator: self.allocator,
+            _kv: PhantomData,
+        }
+    }
+
+    /// Set the [`Allocator`] used for all allocations made by the map.
+    ///
+    /// Note that a copy of the allocator is stored inline in every entry and table
+    /// allocation, as they are freed by the garbage collector without access to the
+    /// map. This is free for zero-sized allocators such as [`Global`].
+    pub fn allocator<A2>(self, allocator: A2) -> HashMapBuilder<K, V, S, A2> {
+        HashMapBuilder {
+            allocator,
+            hasher: self.hasher,
             capacity: self.capacity,
             collector: self.collector,
             resize_mode: self.resize_mode,
@@ -85,18 +125,19 @@ impl<K, V> HashMapBuilder<K, V> {
     }
 }
 
-impl<K, V, S> HashMapBuilder<K, V, S> {
+impl<K, V, S, A> HashMapBuilder<K, V, S, A> {
     /// Set the initial capacity of the map.
     ///
     /// The table should be able to hold at least `capacity` elements before resizing.
     /// However, the capacity is an estimate, and the table may prematurely resize due
     /// to poor hash distribution. If `capacity` is 0, the hash map will not allocate.
-    pub fn capacity(self, capacity: usize) -> HashMapBuilder<K, V, S> {
+    pub fn capacity(self, capacity: usize) -> HashMapBuilder<K, V, S, A> {
         HashMapBuilder {
             capacity,
             hasher: self.hasher,
             collector: self.collector,
             resize_mode: self.resize_mode,
+            allocator: self.allocator,
             _kv: PhantomData,
         }
     }
@@ -108,6 +149,7 @@ impl<K, V, S> HashMapBuilder<K, V, S> {
             hasher: self.hasher,
             capacity: self.capacity,
             collector: self.collector,
+            allocator: self.allocator,
             _kv: PhantomData,
         }
     }
@@ -120,23 +162,44 @@ impl<K, V, S> HashMapBuilder<K, V, S> {
     /// the provided `collector`.
     pub fn collector(self, collector: Collector) -> Self {
         HashMapBuilder {
-            collector,
+            collector: Some(collector),
             hasher: self.hasher,
             capacity: self.capacity,
             resize_mode: self.resize_mode,
+            allocator: self.allocator,
             _kv: PhantomData,
         }
     }
 
     /// Construct a [`HashMap`] from the builder, using the configured options.
-    pub fn build(self) -> HashMap<K, V, S> {
-        HashMap {
-            raw: raw::HashMap::new(self.capacity, self.hasher, self.collector, self.resize_mode),
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the map, or the garbage collector backing it, could
+    /// not be allocated.
+    pub fn build(self) -> Result<HashMap<K, V, S, A>, AllocError>
+    where
+        A: Allocator + Clone + Send + Sync + 'static,
+    {
+        // Create the collector in the map's allocator, unless one was provided.
+        let collector = match self.collector {
+            Some(collector) => collector,
+            None => Collector::new_in(self.allocator.clone())?,
+        };
+
+        Ok(HashMap {
+            raw: raw::HashMap::new(
+                self.capacity,
+                self.hasher,
+                collector,
+                self.resize_mode,
+                self.allocator,
+            )?,
+        })
     }
 }
 
-impl<K, V, S> fmt::Debug for HashMapBuilder<K, V, S> {
+impl<K, V, S, A> fmt::Debug for HashMapBuilder<K, V, S, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HashMapBuilder")
             .field("capacity", &self.capacity)
@@ -196,9 +259,9 @@ impl<K, V> HashMap<K, V> {
     ///
     /// ```
     /// use papaya::HashMap;
-    /// let map: HashMap<&str, i32> = HashMap::new();
+    /// let map: HashMap<&str, i32> = HashMap::new().unwrap();
     /// ```
-    pub fn new() -> HashMap<K, V> {
+    pub fn new() -> Result<HashMap<K, V>, AllocError> {
         HashMap::with_capacity_and_hasher(0, RandomState::new())
     }
 
@@ -215,9 +278,9 @@ impl<K, V> HashMap<K, V> {
     ///
     /// ```
     /// use papaya::HashMap;
-    /// let map: HashMap<&str, i32> = HashMap::with_capacity(10);
+    /// let map: HashMap<&str, i32> = HashMap::with_capacity(10).unwrap();
     /// ```
-    pub fn with_capacity(capacity: usize) -> HashMap<K, V> {
+    pub fn with_capacity(capacity: usize) -> Result<HashMap<K, V>, AllocError> {
         HashMap::with_capacity_and_hasher(capacity, RandomState::new())
     }
 
@@ -229,19 +292,54 @@ impl<K, V> HashMap<K, V> {
         HashMapBuilder {
             capacity: 0,
             hasher: RandomState::default(),
-            collector: Collector::new(),
+            collector: None,
             resize_mode: ResizeMode::default(),
+            allocator: Global,
             _kv: PhantomData,
         }
     }
 }
 
-impl<K, V, S> Default for HashMap<K, V, S>
+impl<K, V, A> HashMap<K, V, RandomState, A>
+where
+    A: Allocator + Clone + Send + Sync + 'static,
+{
+    /// Creates an empty `HashMap` that will use the given allocator.
+    ///
+    /// The hash map is initially created with a capacity of 0, so it will not allocate
+    /// until it is first inserted into.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use papaya::{Global, HashMap};
+    /// let map: HashMap<&str, i32, _, _> = HashMap::new_in(Global).unwrap();
+    /// ```
+    pub fn new_in(allocator: A) -> Result<HashMap<K, V, RandomState, A>, AllocError> {
+        HashMap::with_capacity_and_hasher_in(0, RandomState::new(), allocator)
+    }
+
+    /// Creates an empty `HashMap` with the specified capacity, that will use the given
+    /// allocator.
+    ///
+    /// See [`HashMap::with_capacity`] for details.
+    pub fn with_capacity_in(
+        capacity: usize,
+        allocator: A,
+    ) -> Result<HashMap<K, V, RandomState, A>, AllocError> {
+        HashMap::with_capacity_and_hasher_in(capacity, RandomState::new(), allocator)
+    }
+}
+
+/// Note that unlike the inherent constructors, this trait cannot report allocation
+/// failure, and so panics if the map cannot be allocated.
+impl<K, V, S, A> Default for HashMap<K, V, S, A>
 where
     S: Default,
+    A: Allocator + Clone + Default + Send + Sync + 'static,
 {
     fn default() -> Self {
-        HashMap::with_hasher(S::default())
+        HashMap::with_hasher_in(S::default(), A::default()).expect("failed to allocate `HashMap`")
     }
 }
 
@@ -264,10 +362,10 @@ impl<K, V, S> HashMap<K, V, S> {
     /// use std::hash::RandomState;
     ///
     /// let s = RandomState::new();
-    /// let map = HashMap::with_hasher(s);
-    /// map.pin().insert(1, 2);
+    /// let map = HashMap::with_hasher(s).unwrap();
+    /// map.pin().unwrap().insert(1, 2).unwrap();
     /// ```
-    pub fn with_hasher(hash_builder: S) -> HashMap<K, V, S> {
+    pub fn with_hasher(hash_builder: S) -> Result<HashMap<K, V, S>, AllocError> {
         HashMap::with_capacity_and_hasher(0, hash_builder)
     }
 
@@ -293,18 +391,77 @@ impl<K, V, S> HashMap<K, V, S> {
     /// use std::hash::RandomState;
     ///
     /// let s = RandomState::new();
-    /// let map = HashMap::with_capacity_and_hasher(10, s);
-    /// map.pin().insert(1, 2);
+    /// let map = HashMap::with_capacity_and_hasher(10, s).unwrap();
+    /// map.pin().unwrap().insert(1, 2).unwrap();
     /// ```
-    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> HashMap<K, V, S> {
-        HashMap {
+    pub fn with_capacity_and_hasher(
+        capacity: usize,
+        hash_builder: S,
+    ) -> Result<HashMap<K, V, S>, AllocError> {
+        HashMap::with_capacity_and_hasher_in(capacity, hash_builder, Global)
+    }
+}
+
+impl<K, V, S, A> HashMap<K, V, S, A>
+where
+    A: Allocator + Clone + Send + Sync + 'static,
+{
+    /// Creates an empty `HashMap` which will use the given hash builder to hash keys,
+    /// allocating in the given allocator.
+    ///
+    /// See [`HashMap::with_hasher`] for details.
+    pub fn with_hasher_in(
+        hash_builder: S,
+        allocator: A,
+    ) -> Result<HashMap<K, V, S, A>, AllocError> {
+        HashMap::with_capacity_and_hasher_in(0, hash_builder, allocator)
+    }
+
+    /// Creates an empty `HashMap` with at least the specified capacity, using
+    /// `hash_builder` to hash the keys and `allocator` for all allocations.
+    ///
+    /// See [`HashMap::with_capacity_and_hasher`] for details.
+    pub fn with_capacity_and_hasher_in(
+        capacity: usize,
+        hash_builder: S,
+        allocator: A,
+    ) -> Result<HashMap<K, V, S, A>, AllocError> {
+        let collector = Collector::new_in(allocator.clone())?;
+
+        Ok(HashMap {
             raw: raw::HashMap::new(
                 capacity,
                 hash_builder,
-                Collector::default(),
+                collector,
                 ResizeMode::default(),
-            ),
-        }
+                allocator,
+            )?,
+        })
+    }
+}
+
+impl<K, V, S, A> HashMap<K, V, S, A>
+where
+    A: Allocator + Clone,
+{
+    /// Returns a reference to the allocator used by this map.
+    #[inline]
+    pub fn allocator(&self) -> &A {
+        &self.raw.allocator
+    }
+
+    /// Returns the number of entries that were removed from the map but could not
+    /// be reclaimed because the garbage collector ran out of memory.
+    ///
+    /// Removing an entry never fails, but reclaiming it requires the collector to
+    /// track the retirement, which may allocate. If that allocation fails the entry
+    /// is removed from the map as usual, but its memory, and the memory of anything
+    /// it owns, is leaked and its destructor never runs.
+    ///
+    /// This counter is monotonic and only ever increases.
+    #[inline]
+    pub fn leaked(&self) -> usize {
+        self.raw.leaked()
     }
 
     /// Returns a pinned reference to the map.
@@ -312,11 +469,11 @@ impl<K, V, S> HashMap<K, V, S> {
     /// The returned reference manages a guard internally, preventing garbage collection
     /// for as long as it is held. See the [crate-level documentation](crate#usage) for details.
     #[inline]
-    pub fn pin(&self) -> HashMapRef<'_, K, V, S, LocalGuard<'_>> {
-        HashMapRef {
-            guard: self.raw.guard(),
+    pub fn pin(&self) -> Result<HashMapRef<'_, K, V, S, A, LocalGuard<'_>>, AllocError> {
+        Ok(HashMapRef {
+            guard: self.raw.guard()?,
             map: self,
-        }
+        })
     }
 
     /// Returns a pinned reference to the map.
@@ -328,11 +485,11 @@ impl<K, V, S> HashMap<K, V, S> {
     /// The returned reference manages a guard internally, preventing garbage collection
     /// for as long as it is held. See the [crate-level documentation](crate#usage) for details.
     #[inline]
-    pub fn pin_owned(&self) -> HashMapRef<'_, K, V, S, OwnedGuard<'_>> {
-        HashMapRef {
-            guard: self.raw.owned_guard(),
+    pub fn pin_owned(&self) -> Result<HashMapRef<'_, K, V, S, A, OwnedGuard<'_>>, AllocError> {
+        Ok(HashMapRef {
+            guard: self.raw.owned_guard()?,
             map: self,
-        }
+        })
     }
 
     /// Returns a guard for use with this map.
@@ -340,7 +497,7 @@ impl<K, V, S> HashMap<K, V, S> {
     /// Note that holding on to a guard prevents garbage collection.
     /// See the [crate-level documentation](crate#usage) for details.
     #[inline]
-    pub fn guard(&self) -> LocalGuard<'_> {
+    pub fn guard(&self) -> Result<LocalGuard<'_>, AllocError> {
         self.raw.collector().enter()
     }
 
@@ -353,15 +510,16 @@ impl<K, V, S> HashMap<K, V, S> {
     /// Note that holding on to a guard prevents garbage collection.
     /// See the [crate-level documentation](crate#usage) for details.
     #[inline]
-    pub fn owned_guard(&self) -> OwnedGuard<'_> {
+    pub fn owned_guard(&self) -> Result<OwnedGuard<'_>, AllocError> {
         self.raw.collector().enter_owned()
     }
 }
 
-impl<K, V, S> HashMap<K, V, S>
+impl<K, V, S, A> HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     /// Returns the number of entries in the map.
     ///
@@ -370,10 +528,10 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
+    /// let map = HashMap::new().unwrap();
     ///
-    /// map.pin().insert(1, "a");
-    /// map.pin().insert(2, "b");
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// map.pin().unwrap().insert(2, "b").unwrap();
     /// assert!(map.len() == 2);
     /// ```
     #[inline]
@@ -388,9 +546,9 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
+    /// let map = HashMap::new().unwrap();
     /// assert!(map.is_empty());
-    /// map.pin().insert("a", 1);
+    /// map.pin().unwrap().insert("a", 1).unwrap();
     /// assert!(!map.is_empty());
     /// ```
     #[inline]
@@ -413,10 +571,10 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert(1, "a");
-    /// assert_eq!(map.pin().contains_key(&1), true);
-    /// assert_eq!(map.pin().contains_key(&2), false);
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// assert_eq!(map.pin().unwrap().contains_key(&1), true);
+    /// assert_eq!(map.pin().unwrap().contains_key(&2), false);
     /// ```
     #[inline]
     pub fn contains_key<Q>(&self, key: &Q, guard: &impl Guard) -> bool
@@ -440,10 +598,10 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert(1, "a");
-    /// assert_eq!(map.pin().get(&1), Some(&"a"));
-    /// assert_eq!(map.pin().get(&2), None);
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// assert_eq!(map.pin().unwrap().get(&1), Some(&"a"));
+    /// assert_eq!(map.pin().unwrap().get(&2), None);
     /// ```
     #[inline]
     pub fn get<'g, Q>(&self, key: &Q, guard: &'g impl Guard) -> Option<&'g V>
@@ -471,10 +629,10 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert(1, "a");
-    /// assert_eq!(map.pin().get_key_value(&1), Some((&1, &"a")));
-    /// assert_eq!(map.pin().get_key_value(&2), None);
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// assert_eq!(map.pin().unwrap().get_key_value(&1), Some((&1, &"a")));
+    /// assert_eq!(map.pin().unwrap().get_key_value(&2), None);
     /// ```
     #[inline]
     pub fn get_key_value<'g, Q>(&self, key: &Q, guard: &'g impl Guard) -> Option<(&'g K, &'g V)>
@@ -500,19 +658,24 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// assert_eq!(map.pin().insert(37, "a"), None);
-    /// assert_eq!(map.pin().is_empty(), false);
+    /// let map = HashMap::new().unwrap();
+    /// assert_eq!(map.pin().unwrap().insert(37, "a").unwrap(), None);
+    /// assert_eq!(map.pin().unwrap().is_empty(), false);
     ///
-    /// map.pin().insert(37, "b");
-    /// assert_eq!(map.pin().insert(37, "c"), Some(&"b"));
-    /// assert_eq!(map.pin().get(&37), Some(&"c"));
+    /// map.pin().unwrap().insert(37, "b").unwrap();
+    /// assert_eq!(map.pin().unwrap().insert(37, "c").unwrap(), Some(&"b"));
+    /// assert_eq!(map.pin().unwrap().get(&37), Some(&"c"));
     /// ```
     #[inline]
-    pub fn insert<'g>(&self, key: K, value: V, guard: &'g impl Guard) -> Option<&'g V> {
-        match self.raw.insert(key, value, true, self.raw.verify(guard)) {
-            InsertResult::Inserted(_) => None,
-            InsertResult::Replaced(value) => Some(value),
+    pub fn insert<'g>(
+        &self,
+        key: K,
+        value: V,
+        guard: &'g impl Guard,
+    ) -> Result<Option<&'g V>, AllocError> {
+        match self.raw.insert(key, value, true, self.raw.verify(guard))? {
+            InsertResult::Inserted(_) => Ok(None),
+            InsertResult::Replaced(value) => Ok(Some(value)),
             InsertResult::Error { .. } => unreachable!(),
         }
     }
@@ -528,12 +691,12 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// let map = map.pin();
+    /// let map = HashMap::new().unwrap();
+    /// let map = map.pin().unwrap();
     ///
-    /// assert_eq!(map.try_insert(37, "a").unwrap(), &"a");
+    /// assert_eq!(map.try_insert(37, "a").unwrap(), Ok(&"a"));
     ///
-    /// let err = map.try_insert(37, "b").unwrap_err();
+    /// let err = map.try_insert(37, "b").unwrap().unwrap_err();
     /// assert_eq!(err.current, &"a");
     /// assert_eq!(err.not_inserted, "b");
     /// ```
@@ -543,17 +706,17 @@ where
         key: K,
         value: V,
         guard: &'g impl Guard,
-    ) -> Result<&'g V, OccupiedError<'g, V>> {
+    ) -> Result<Result<&'g V, OccupiedError<'g, V>>, AllocError> {
         // Safety: Checked the guard above.
-        match self.raw.insert(key, value, false, self.raw.verify(guard)) {
-            InsertResult::Inserted(value) => Ok(value),
+        match self.raw.insert(key, value, false, self.raw.verify(guard))? {
+            InsertResult::Inserted(value) => Ok(Ok(value)),
             InsertResult::Error {
                 current,
                 not_inserted,
-            } => Err(OccupiedError {
+            } => Ok(Err(OccupiedError {
                 current,
                 not_inserted,
-            }),
+            })),
             InsertResult::Replaced(_) => unreachable!(),
         }
     }
@@ -569,12 +732,12 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// let map = map.pin();
+    /// let map = HashMap::new().unwrap();
+    /// let map = map.pin().unwrap();
     ///
-    /// assert_eq!(map.try_insert_with(37, || "a").unwrap(), &"a");
+    /// assert_eq!(map.try_insert_with(37, || "a").unwrap(), Ok(&"a"));
     ///
-    /// let current = map.try_insert_with(37, || "b").unwrap_err();
+    /// let current = map.try_insert_with(37, || "b").unwrap().unwrap_err();
     /// assert_eq!(current, &"a");
     /// ```
     #[inline]
@@ -583,7 +746,7 @@ where
         key: K,
         f: F,
         guard: &'g impl Guard,
-    ) -> Result<&'g V, &'g V>
+    ) -> Result<Result<&'g V, &'g V>, AllocError>
     where
         F: FnOnce() -> V,
         K: 'g,
@@ -601,17 +764,22 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// assert_eq!(map.pin().get_or_insert("a", 3), &3);
-    /// assert_eq!(map.pin().get_or_insert("a", 6), &3);
+    /// let map = HashMap::new().unwrap();
+    /// assert_eq!(map.pin().unwrap().get_or_insert("a", 3).unwrap(), &3);
+    /// assert_eq!(map.pin().unwrap().get_or_insert("a", 6).unwrap(), &3);
     /// ```
     #[inline]
-    pub fn get_or_insert<'g>(&self, key: K, value: V, guard: &'g impl Guard) -> &'g V {
+    pub fn get_or_insert<'g>(
+        &self,
+        key: K,
+        value: V,
+        guard: &'g impl Guard,
+    ) -> Result<&'g V, AllocError> {
         // Note that we use `try_insert` instead of `compute` or `get_or_insert_with` here, as it
         // allows us to avoid the closure indirection.
-        match self.try_insert(key, value, guard) {
-            Ok(inserted) => inserted,
-            Err(OccupiedError { current, .. }) => current,
+        match self.try_insert(key, value, guard)? {
+            Ok(inserted) => Ok(inserted),
+            Err(OccupiedError { current, .. }) => Ok(current),
         }
     }
 
@@ -628,12 +796,17 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// assert_eq!(map.pin().get_or_insert_with("a", || 3), &3);
-    /// assert_eq!(map.pin().get_or_insert_with("a", || 6), &3);
+    /// let map = HashMap::new().unwrap();
+    /// assert_eq!(map.pin().unwrap().get_or_insert_with("a", || 3).unwrap(), &3);
+    /// assert_eq!(map.pin().unwrap().get_or_insert_with("a", || 6).unwrap(), &3);
     /// ```
     #[inline]
-    pub fn get_or_insert_with<'g, F>(&self, key: K, f: F, guard: &'g impl Guard) -> &'g V
+    pub fn get_or_insert_with<'g, F>(
+        &self,
+        key: K,
+        f: F,
+        guard: &'g impl Guard,
+    ) -> Result<&'g V, AllocError>
     where
         F: FnOnce() -> V,
         K: 'g,
@@ -663,15 +836,20 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert("a", 1);
-    /// assert_eq!(map.pin().get(&"a"), Some(&1));
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert("a", 1).unwrap();
+    /// assert_eq!(map.pin().unwrap().get(&"a"), Some(&1));
     ///
-    /// map.pin().update("a", |v| v + 1);
-    /// assert_eq!(map.pin().get(&"a"), Some(&2));
+    /// map.pin().unwrap().update("a", |v| v + 1).unwrap();
+    /// assert_eq!(map.pin().unwrap().get(&"a"), Some(&2));
     /// ```
     #[inline]
-    pub fn update<'g, F>(&self, key: K, update: F, guard: &'g impl Guard) -> Option<&'g V>
+    pub fn update<'g, F>(
+        &self,
+        key: K,
+        update: F,
+        guard: &'g impl Guard,
+    ) -> Result<Option<&'g V>, AllocError>
     where
         F: Fn(&V) -> V,
         K: 'g,
@@ -692,9 +870,9 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// assert_eq!(*map.pin().update_or_insert("a", |i| i + 1, 0), 0);
-    /// assert_eq!(*map.pin().update_or_insert("a", |i| i + 1, 0), 1);
+    /// let map = HashMap::new().unwrap();
+    /// assert_eq!(*map.pin().unwrap().update_or_insert("a", |i| i + 1, 0).unwrap(), 0);
+    /// assert_eq!(*map.pin().unwrap().update_or_insert("a", |i| i + 1, 0).unwrap(), 1);
     /// ```
     #[inline]
     pub fn update_or_insert<'g, F>(
@@ -703,7 +881,7 @@ where
         update: F,
         value: V,
         guard: &'g impl Guard,
-    ) -> &'g V
+    ) -> Result<&'g V, AllocError>
     where
         F: Fn(&V) -> V,
         K: 'g,
@@ -725,9 +903,9 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// assert_eq!(*map.pin().update_or_insert_with("a", |i| i + 1, || 0), 0);
-    /// assert_eq!(*map.pin().update_or_insert_with("a", |i| i + 1, || 0), 1);
+    /// let map = HashMap::new().unwrap();
+    /// assert_eq!(*map.pin().unwrap().update_or_insert_with("a", |i| i + 1, || 0).unwrap(), 0);
+    /// assert_eq!(*map.pin().unwrap().update_or_insert_with("a", |i| i + 1, || 0).unwrap(), 1);
     /// ```
     #[inline]
     pub fn update_or_insert_with<'g, U, F>(
@@ -736,7 +914,7 @@ where
         update: U,
         f: F,
         guard: &'g impl Guard,
-    ) -> &'g V
+    ) -> Result<&'g V, AllocError>
     where
         F: FnOnce() -> V,
         U: Fn(&V) -> V,
@@ -764,8 +942,8 @@ where
     /// ```rust
     /// use papaya::{HashMap, Operation, Compute};
     ///
-    /// let map = HashMap::new();
-    /// let map = map.pin();
+    /// let map = HashMap::new().unwrap();
+    /// let map = map.pin().unwrap();
     ///
     /// let compute = |entry| match entry {
     ///     // Remove the value if it is even.
@@ -782,14 +960,14 @@ where
     ///     None => Operation::Abort(()),
     /// };
     ///
-    /// assert_eq!(map.compute('A', compute), Compute::Aborted(()));
+    /// assert_eq!(map.compute('A', compute).unwrap(), Compute::Aborted(()));
     ///
-    /// map.insert('A', 1);
-    /// assert_eq!(map.compute('A', compute), Compute::Updated {
+    /// map.insert('A', 1).unwrap();
+    /// assert_eq!(map.compute('A', compute).unwrap(), Compute::Updated {
     ///     old: (&'A', &1),
     ///     new: (&'A', &2),
     /// });
-    /// assert_eq!(map.compute('A', compute), Compute::Removed(&'A', &2));
+    /// assert_eq!(map.compute('A', compute).unwrap(), Compute::Removed(&'A', &2));
     /// ```
     #[inline]
     pub fn compute<'g, F, T>(
@@ -797,7 +975,7 @@ where
         key: K,
         compute: F,
         guard: &'g impl Guard,
-    ) -> Compute<'g, K, V, T>
+    ) -> Result<Compute<'g, K, V, T>, AllocError>
     where
         F: FnMut(Option<(&'g K, &'g V)>) -> Operation<V, T>,
     {
@@ -816,20 +994,24 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert(1, "a");
-    /// assert_eq!(map.pin().remove(&1), Some(&"a"));
-    /// assert_eq!(map.pin().remove(&1), None);
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// assert_eq!(map.pin().unwrap().remove(&1).unwrap(), Some(&"a"));
+    /// assert_eq!(map.pin().unwrap().remove(&1).unwrap(), None);
     /// ```
     #[inline]
-    pub fn remove<'g, Q>(&self, key: &Q, guard: &'g impl Guard) -> Option<&'g V>
+    pub fn remove<'g, Q>(
+        &self,
+        key: &Q,
+        guard: &'g impl Guard,
+    ) -> Result<Option<&'g V>, AllocError>
     where
         K: 'g,
         Q: Equivalent<K> + Hash + ?Sized,
     {
-        match self.raw.remove(key, self.raw.verify(guard)) {
-            Some((_, value)) => Some(value),
-            None => None,
+        match self.raw.remove(key, self.raw.verify(guard))? {
+            Some((_, value)) => Ok(Some(value)),
+            None => Ok(None),
         }
     }
 
@@ -845,14 +1027,18 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert(1, "a");
-    /// assert_eq!(map.pin().get(&1), Some(&"a"));
-    /// assert_eq!(map.pin().remove_entry(&1), Some((&1, &"a")));
-    /// assert_eq!(map.pin().remove(&1), None);
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// assert_eq!(map.pin().unwrap().get(&1), Some(&"a"));
+    /// assert_eq!(map.pin().unwrap().remove_entry(&1).unwrap(), Some((&1, &"a")));
+    /// assert_eq!(map.pin().unwrap().remove(&1).unwrap(), None);
     /// ```
     #[inline]
-    pub fn remove_entry<'g, Q>(&self, key: &Q, guard: &'g impl Guard) -> Option<(&'g K, &'g V)>
+    pub fn remove_entry<'g, Q>(
+        &self,
+        key: &Q,
+        guard: &'g impl Guard,
+    ) -> Result<Option<(&'g K, &'g V)>, AllocError>
     where
         K: 'g,
         Q: Equivalent<K> + Hash + ?Sized,
@@ -876,13 +1062,13 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
-    /// map.pin().insert(1, "a");
+    /// let map = HashMap::new().unwrap();
+    /// map.pin().unwrap().insert(1, "a").unwrap();
     ///
-    /// assert_eq!(map.pin().remove_if(&1, |k, v| *v == "b"), Err((&1, &"a")));
-    /// assert_eq!(map.pin().get(&1), Some(&"a"));
-    /// assert_eq!(map.pin().remove_if(&1, |k, v| *v == "a"), Ok(Some((&1, &"a"))));
-    /// assert_eq!(map.pin().remove_if(&1, |_, _| true), Ok(None));
+    /// assert_eq!(map.pin().unwrap().remove_if(&1, |k, v| *v == "b").unwrap(), Err((&1, &"a")));
+    /// assert_eq!(map.pin().unwrap().get(&1), Some(&"a"));
+    /// assert_eq!(map.pin().unwrap().remove_if(&1, |k, v| *v == "a").unwrap(), Ok(Some((&1, &"a"))));
+    /// assert_eq!(map.pin().unwrap().remove_if(&1, |_, _| true).unwrap(), Ok(None));
     /// ```
     #[inline]
     pub fn remove_if<'g, Q, F>(
@@ -890,7 +1076,7 @@ where
         key: &Q,
         should_remove: F,
         guard: &'g impl Guard,
-    ) -> Result<Option<(&'g K, &'g V)>, (&'g K, &'g V)>
+    ) -> Result<Result<Option<(&'g K, &'g V)>, (&'g K, &'g V)>, AllocError>
     where
         Q: Equivalent<K> + Hash + ?Sized,
         F: FnMut(&K, &V) -> bool,
@@ -916,11 +1102,11 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map: HashMap<&str, i32> = HashMap::new();
-    /// map.pin().reserve(10);
+    /// let map: HashMap<&str, i32> = HashMap::new().unwrap();
+    /// map.pin().unwrap().reserve(10).unwrap();
     /// ```
     #[inline]
-    pub fn reserve(&self, additional: usize, guard: &impl Guard) {
+    pub fn reserve(&self, additional: usize, guard: &impl Guard) -> Result<(), AllocError> {
         self.raw.reserve(additional, self.raw.verify(guard))
     }
 
@@ -935,14 +1121,14 @@ where
     /// ```
     /// use papaya::HashMap;
     ///
-    /// let map = HashMap::new();
+    /// let map = HashMap::new().unwrap();
     ///
-    /// map.pin().insert(1, "a");
-    /// map.pin().clear();
-    /// assert!(map.pin().is_empty());
+    /// map.pin().unwrap().insert(1, "a").unwrap();
+    /// map.pin().unwrap().clear().unwrap();
+    /// assert!(map.pin().unwrap().is_empty());
     /// ```
     #[inline]
-    pub fn clear(&self, guard: &impl Guard) {
+    pub fn clear(&self, guard: &impl Guard) -> Result<(), AllocError> {
         self.raw.clear(self.raw.verify(guard))
     }
 
@@ -964,11 +1150,11 @@ where
     /// use papaya::HashMap;
     ///
     /// let mut map: HashMap<i32, i32> = (0..8).map(|x| (x, x * 10)).collect();
-    /// map.pin().retain(|&k, _| k % 2 == 0);
+    /// map.pin().unwrap().retain(|&k, _| k % 2 == 0).unwrap();
     /// assert_eq!(map.len(), 4);
     /// ```
     #[inline]
-    pub fn retain<F>(&self, f: F, guard: &impl Guard)
+    pub fn retain<F>(&self, f: F, guard: &impl Guard) -> Result<(), AllocError>
     where
         F: FnMut(&K, &V) -> bool,
     {
@@ -993,17 +1179,17 @@ where
     ///     ("c", 3),
     /// ]);
     ///
-    /// for (key, val) in map.pin().iter() {
+    /// for (key, val) in map.pin().unwrap().iter().unwrap() {
     ///     println!("key: {key} val: {val}");
     /// }
     #[inline]
-    pub fn iter<'g, G>(&self, guard: &'g G) -> Iter<'g, K, V, G>
+    pub fn iter<'g, G>(&self, guard: &'g G) -> Result<Iter<'g, K, V, G>, AllocError>
     where
         G: Guard,
     {
-        Iter {
-            raw: self.raw.iter(self.raw.verify(guard)),
-        }
+        Ok(Iter {
+            raw: self.raw.iter(self.raw.verify(guard))?,
+        })
     }
 
     /// An iterator visiting all keys in arbitrary order.
@@ -1024,18 +1210,18 @@ where
     ///     ("c", 3),
     /// ]);
     ///
-    /// for key in map.pin().keys() {
+    /// for key in map.pin().unwrap().keys().unwrap() {
     ///     println!("{key}");
     /// }
     /// ```
     #[inline]
-    pub fn keys<'g, G>(&self, guard: &'g G) -> Keys<'g, K, V, G>
+    pub fn keys<'g, G>(&self, guard: &'g G) -> Result<Keys<'g, K, V, G>, AllocError>
     where
         G: Guard,
     {
-        Keys {
-            iter: self.iter(guard),
-        }
+        Ok(Keys {
+            iter: self.iter(guard)?,
+        })
     }
 
     /// An iterator visiting all values in arbitrary order.
@@ -1056,18 +1242,18 @@ where
     ///     ("c", 3),
     /// ]);
     ///
-    /// for value in map.pin().values() {
+    /// for value in map.pin().unwrap().values().unwrap() {
     ///     println!("{value}");
     /// }
     /// ```
     #[inline]
-    pub fn values<'g, G>(&self, guard: &'g G) -> Values<'g, K, V, G>
+    pub fn values<'g, G>(&self, guard: &'g G) -> Result<Values<'g, K, V, G>, AllocError>
     where
         G: Guard,
     {
-        Values {
-            iter: self.iter(guard),
-        }
+        Ok(Values {
+            iter: self.iter(guard)?,
+        })
     }
 }
 
@@ -1121,48 +1307,57 @@ pub struct OccupiedError<'a, V: 'a> {
     pub not_inserted: V,
 }
 
-impl<K, V, S> PartialEq for HashMap<K, V, S>
+impl<K, V, S, A> PartialEq for HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     V: PartialEq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     fn eq(&self, other: &Self) -> bool {
         if self.len() != other.len() {
             return false;
         }
 
-        let (guard1, guard2) = (&self.guard(), &other.guard());
+        let (guard1, guard2) = (
+            &self.guard().expect("failed to allocate"),
+            &other.guard().expect("failed to allocate"),
+        );
 
-        let mut iter = self.iter(guard1);
+        let mut iter = self.iter(guard1).expect("failed to allocate");
         iter.all(|(key, value)| other.get(key, guard2).is_some_and(|v| *value == *v))
     }
 }
 
-impl<K, V, S> Eq for HashMap<K, V, S>
+impl<K, V, S, A> Eq for HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     V: Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
 }
 
-impl<K, V, S> fmt::Debug for HashMap<K, V, S>
+impl<K, V, S, A> fmt::Debug for HashMap<K, V, S, A>
 where
     K: Hash + Eq + fmt::Debug,
     V: fmt::Debug,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let guard = self.guard();
-        f.debug_map().entries(self.iter(&guard)).finish()
+        let guard = self.guard().expect("failed to allocate");
+        f.debug_map()
+            .entries(self.iter(&guard).expect("failed to allocate"))
+            .finish()
     }
 }
 
-impl<K, V, S> Extend<(K, V)> for &HashMap<K, V, S>
+impl<K, V, S, A> Extend<(K, V)> for &HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
         // from `hashbrown::HashMap::extend`:
@@ -1177,20 +1372,21 @@ where
             (iter.size_hint().0 + 1) / 2
         };
 
-        let guard = self.guard();
-        self.reserve(reserve, &guard);
+        let guard = self.guard().expect("failed to allocate");
+        self.reserve(reserve, &guard).expect("failed to allocate");
 
         for (key, value) in iter {
-            self.insert(key, value, &guard);
+            self.insert(key, value, &guard).expect("failed to allocate");
         }
     }
 }
 
-impl<'a, K, V, S> Extend<(&'a K, &'a V)> for &HashMap<K, V, S>
+impl<'a, K, V, S, A> Extend<(&'a K, &'a V)> for &HashMap<K, V, S, A>
 where
     K: Copy + Hash + Eq,
     V: Copy,
     S: BuildHasher,
+    A: Allocator + Clone,
 {
     fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: T) {
         self.extend(iter.into_iter().map(|(&key, &value)| (key, value)));
@@ -1206,27 +1402,33 @@ where
     }
 }
 
-impl<K, V, S> FromIterator<(K, V)> for HashMap<K, V, S>
+impl<K, V, S, A> FromIterator<(K, V)> for HashMap<K, V, S, A>
 where
     K: Hash + Eq,
     S: BuildHasher + Default,
+    A: Allocator + Clone + Default + Send + Sync + 'static,
 {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
         let mut iter = iter.into_iter();
 
         if let Some((key, value)) = iter.next() {
             let (lower, _) = iter.size_hint();
-            let map = HashMap::with_capacity_and_hasher(lower.saturating_add(1), S::default());
+            let map = HashMap::with_capacity_and_hasher_in(
+                lower.saturating_add(1),
+                S::default(),
+                A::default(),
+            )
+            .expect("failed to allocate `HashMap`");
 
             // Ideally we could use an unprotected guard here. However, `insert`
             // returns references to values that were replaced and retired, so
             // we need a "real" guard. A `raw_insert` method that strictly returns
             // pointers would fix this.
             {
-                let map = map.pin();
-                map.insert(key, value);
+                let map = map.pin().expect("failed to allocate");
+                map.insert(key, value).expect("failed to allocate");
                 for (key, value) in iter {
-                    map.insert(key, value);
+                    map.insert(key, value).expect("failed to allocate");
                 }
             }
 
@@ -1237,23 +1439,33 @@ where
     }
 }
 
-impl<K, V, S> Clone for HashMap<K, V, S>
+impl<K, V, S, A> Clone for HashMap<K, V, S, A>
 where
     K: Clone + Hash + Eq,
     V: Clone,
     S: BuildHasher + Clone,
+    A: Allocator + Clone + Send + Sync + 'static,
 {
-    fn clone(&self) -> HashMap<K, V, S> {
+    /// Note that unlike the inherent constructors, this trait cannot report allocation
+    /// failure, and so panics if the map cannot be allocated.
+    fn clone(&self) -> HashMap<K, V, S, A> {
         let other = HashMap::builder()
             .capacity(self.len())
             .hasher(self.raw.hasher.clone())
-            .collector(seize::Collector::new())
-            .build();
+            .allocator(self.raw.allocator.clone())
+            .build()
+            .expect("failed to allocate `HashMap`");
 
         {
-            let (guard1, guard2) = (&self.guard(), &other.guard());
-            for (key, value) in self.iter(guard1) {
-                other.insert(key.clone(), value.clone(), guard2);
+            let (guard1, guard2) = (
+                &self.guard().expect("failed to allocate"),
+                &other.guard().expect("failed to allocate"),
+            );
+
+            for (key, value) in self.iter(guard1).expect("failed to allocate") {
+                other
+                    .insert(key.clone(), value.clone(), guard2)
+                    .expect("failed to allocate");
             }
         }
 
@@ -1265,20 +1477,24 @@ where
 ///
 /// This type is created with [`HashMap::pin`] and can be used to easily access a [`HashMap`]
 /// without explicitly managing a guard. See the [crate-level documentation](crate#usage) for details.
-pub struct HashMapRef<'map, K, V, S, G> {
+pub struct HashMapRef<'map, K, V, S, A, G>
+where
+    A: Allocator + Clone,
+{
     guard: MapGuard<G>,
-    map: &'map HashMap<K, V, S>,
+    map: &'map HashMap<K, V, S, A>,
 }
 
-impl<'map, K, V, S, G> HashMapRef<'map, K, V, S, G>
+impl<'map, K, V, S, A, G> HashMapRef<'map, K, V, S, A, G>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
     G: Guard,
 {
     /// Returns a reference to the inner [`HashMap`].
     #[inline]
-    pub fn map(&self) -> &'map HashMap<K, V, S> {
+    pub fn map(&self) -> &'map HashMap<K, V, S, A> {
         self.map
     }
 
@@ -1338,10 +1554,10 @@ where
     ///
     /// See [`HashMap::insert`] for details.
     #[inline]
-    pub fn insert(&self, key: K, value: V) -> Option<&V> {
-        match self.map.raw.insert(key, value, true, &self.guard) {
-            InsertResult::Inserted(_) => None,
-            InsertResult::Replaced(value) => Some(value),
+    pub fn insert(&self, key: K, value: V) -> Result<Option<&V>, AllocError> {
+        match self.map.raw.insert(key, value, true, &self.guard)? {
+            InsertResult::Inserted(_) => Ok(None),
+            InsertResult::Replaced(value) => Ok(Some(value)),
             InsertResult::Error { .. } => unreachable!(),
         }
     }
@@ -1351,16 +1567,20 @@ where
     ///
     /// See [`HashMap::try_insert`] for details.
     #[inline]
-    pub fn try_insert(&self, key: K, value: V) -> Result<&V, OccupiedError<'_, V>> {
-        match self.map.raw.insert(key, value, false, &self.guard) {
-            InsertResult::Inserted(value) => Ok(value),
+    pub fn try_insert(
+        &self,
+        key: K,
+        value: V,
+    ) -> Result<Result<&V, OccupiedError<'_, V>>, AllocError> {
+        match self.map.raw.insert(key, value, false, &self.guard)? {
+            InsertResult::Inserted(value) => Ok(Ok(value)),
             InsertResult::Error {
                 current,
                 not_inserted,
-            } => Err(OccupiedError {
+            } => Ok(Err(OccupiedError {
                 current,
                 not_inserted,
-            }),
+            })),
             InsertResult::Replaced(_) => unreachable!(),
         }
     }
@@ -1370,7 +1590,7 @@ where
     ///
     /// See [`HashMap::try_insert_with`] for details.
     #[inline]
-    pub fn try_insert_with<F>(&self, key: K, f: F) -> Result<&V, &V>
+    pub fn try_insert_with<F>(&self, key: K, f: F) -> Result<Result<&V, &V>, AllocError>
     where
         F: FnOnce() -> V,
     {
@@ -1381,12 +1601,12 @@ where
     ///
     /// See [`HashMap::get_or_insert`] for details.
     #[inline]
-    pub fn get_or_insert(&self, key: K, value: V) -> &V {
+    pub fn get_or_insert(&self, key: K, value: V) -> Result<&V, AllocError> {
         // Note that we use `try_insert` instead of `compute` or `get_or_insert_with` here, as it
         // allows us to avoid the closure indirection.
-        match self.try_insert(key, value) {
-            Ok(inserted) => inserted,
-            Err(OccupiedError { current, .. }) => current,
+        match self.try_insert(key, value)? {
+            Ok(inserted) => Ok(inserted),
+            Err(OccupiedError { current, .. }) => Ok(current),
         }
     }
 
@@ -1395,7 +1615,7 @@ where
     ///
     /// See [`HashMap::get_or_insert_with`] for details.
     #[inline]
-    pub fn get_or_insert_with<F>(&self, key: K, f: F) -> &V
+    pub fn get_or_insert_with<F>(&self, key: K, f: F) -> Result<&V, AllocError>
     where
         F: FnOnce() -> V,
     {
@@ -1406,7 +1626,7 @@ where
     ///
     /// See [`HashMap::update`] for details.
     #[inline]
-    pub fn update<F>(&self, key: K, update: F) -> Option<&V>
+    pub fn update<F>(&self, key: K, update: F) -> Result<Option<&V>, AllocError>
     where
         F: Fn(&V) -> V,
     {
@@ -1417,7 +1637,7 @@ where
     ///
     /// See [`HashMap::update_or_insert`] for details.
     #[inline]
-    pub fn update_or_insert<F>(&self, key: K, update: F, value: V) -> &V
+    pub fn update_or_insert<F>(&self, key: K, update: F, value: V) -> Result<&V, AllocError>
     where
         F: Fn(&V) -> V,
     {
@@ -1428,7 +1648,7 @@ where
     ///
     /// See [`HashMap::update_or_insert_with`] for details.
     #[inline]
-    pub fn update_or_insert_with<U, F>(&self, key: K, update: U, f: F) -> &V
+    pub fn update_or_insert_with<U, F>(&self, key: K, update: U, f: F) -> Result<&V, AllocError>
     where
         F: FnOnce() -> V,
         U: Fn(&V) -> V,
@@ -1442,7 +1662,11 @@ where
     //
     /// See [`HashMap::compute`] for details.
     #[inline]
-    pub fn compute<'g, F, T>(&'g self, key: K, compute: F) -> Compute<'g, K, V, T>
+    pub fn compute<'g, F, T>(
+        &'g self,
+        key: K,
+        compute: F,
+    ) -> Result<Compute<'g, K, V, T>, AllocError>
     where
         F: FnMut(Option<(&'g K, &'g V)>) -> Operation<V, T>,
     {
@@ -1454,13 +1678,13 @@ where
     ///
     /// See [`HashMap::remove`] for details.
     #[inline]
-    pub fn remove<Q>(&self, key: &Q) -> Option<&V>
+    pub fn remove<Q>(&self, key: &Q) -> Result<Option<&V>, AllocError>
     where
         Q: Equivalent<K> + Hash + ?Sized,
     {
-        match self.map.raw.remove(key, &self.guard) {
-            Some((_, value)) => Some(value),
-            None => None,
+        match self.map.raw.remove(key, &self.guard)? {
+            Some((_, value)) => Ok(Some(value)),
+            None => Ok(None),
         }
     }
 
@@ -1469,7 +1693,7 @@ where
     ///
     /// See [`HashMap::remove_entry`] for details.
     #[inline]
-    pub fn remove_entry<Q>(&self, key: &Q) -> Option<(&K, &V)>
+    pub fn remove_entry<Q>(&self, key: &Q) -> Result<Option<(&K, &V)>, AllocError>
     where
         Q: Equivalent<K> + Hash + ?Sized,
     {
@@ -1480,7 +1704,12 @@ where
     ///
     /// See [`HashMap::remove_if`] for details.
     #[inline]
-    pub fn remove_if<Q, F>(&self, key: &Q, should_remove: F) -> Result<Option<(&K, &V)>, (&K, &V)>
+    #[allow(clippy::type_complexity)]
+    pub fn remove_if<Q, F>(
+        &self,
+        key: &Q,
+        should_remove: F,
+    ) -> Result<Result<Option<(&K, &V)>, (&K, &V)>, AllocError>
     where
         Q: Equivalent<K> + Hash + ?Sized,
         F: FnMut(&K, &V) -> bool,
@@ -1492,7 +1721,7 @@ where
     ///
     /// See [`HashMap::clear`] for details.
     #[inline]
-    pub fn clear(&self) {
+    pub fn clear(&self) -> Result<(), AllocError> {
         self.map.raw.clear(&self.guard)
     }
 
@@ -1500,7 +1729,7 @@ where
     ///
     /// See [`HashMap::retain`] for details.
     #[inline]
-    pub fn retain<F>(&self, f: F)
+    pub fn retain<F>(&self, f: F) -> Result<(), AllocError>
     where
         F: FnMut(&K, &V) -> bool,
     {
@@ -1512,7 +1741,7 @@ where
     ///
     /// See [`HashMap::reserve`] for details.
     #[inline]
-    pub fn reserve(&self, additional: usize) {
+    pub fn reserve(&self, additional: usize) -> Result<(), AllocError> {
         self.map.raw.reserve(additional, &self.guard)
     }
 
@@ -1521,10 +1750,10 @@ where
     ///
     /// See [`HashMap::iter`] for details.
     #[inline]
-    pub fn iter(&self) -> Iter<'_, K, V, G> {
-        Iter {
-            raw: self.map.raw.iter(&self.guard),
-        }
+    pub fn iter(&self) -> Result<Iter<'_, K, V, G>, AllocError> {
+        Ok(Iter {
+            raw: self.map.raw.iter(&self.guard)?,
+        })
     }
 
     /// An iterator visiting all keys in arbitrary order.
@@ -1532,8 +1761,8 @@ where
     ///
     /// See [`HashMap::keys`] for details.
     #[inline]
-    pub fn keys(&self) -> Keys<'_, K, V, G> {
-        Keys { iter: self.iter() }
+    pub fn keys(&self) -> Result<Keys<'_, K, V, G>, AllocError> {
+        Ok(Keys { iter: self.iter()? })
     }
 
     /// An iterator visiting all values in arbitrary order.
@@ -1541,34 +1770,40 @@ where
     ///
     /// See [`HashMap::values`] for details.
     #[inline]
-    pub fn values(&self) -> Values<'_, K, V, G> {
-        Values { iter: self.iter() }
+    pub fn values(&self) -> Result<Values<'_, K, V, G>, AllocError> {
+        Ok(Values { iter: self.iter()? })
     }
 }
 
-impl<K, V, S, G> fmt::Debug for HashMapRef<'_, K, V, S, G>
+impl<K, V, S, A, G> fmt::Debug for HashMapRef<'_, K, V, S, A, G>
 where
     K: Hash + Eq + fmt::Debug,
     V: fmt::Debug,
     S: BuildHasher,
+    A: Allocator + Clone,
     G: Guard,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
+        f.debug_map()
+            .entries(self.iter().expect("failed to allocate"))
+            .finish()
     }
 }
 
-impl<'a, K, V, S, G> IntoIterator for &'a HashMapRef<'_, K, V, S, G>
+impl<'a, K, V, S, A, G> IntoIterator for &'a HashMapRef<'_, K, V, S, A, G>
 where
     K: Hash + Eq,
     S: BuildHasher,
+    A: Allocator + Clone,
     G: Guard,
 {
     type Item = (&'a K, &'a V);
     type IntoIter = Iter<'a, K, V, G>;
 
+    /// Note that this trait cannot report allocation failure, and so panics if
+    /// completing an in-progress resize requires an allocation that fails.
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        self.iter().expect("failed to allocate")
     }
 }
 

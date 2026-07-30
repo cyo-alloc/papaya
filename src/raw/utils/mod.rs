@@ -62,8 +62,17 @@ where
     }
 
     #[inline]
-    unsafe fn defer_retire<T>(&self, ptr: *mut T, reclaim: unsafe fn(*mut T, &seize::Collector)) {
-        unsafe { self.0.defer_retire(ptr, reclaim) };
+    fn reserve_retire(&self) -> Result<(), seize::alloc::AllocError> {
+        self.0.reserve_retire()
+    }
+
+    #[inline]
+    unsafe fn defer_retire<T>(
+        &self,
+        ptr: *mut T,
+        reclaim: unsafe fn(*mut T, &seize::Collector),
+    ) -> Result<(), seize::alloc::AllocError> {
+        unsafe { self.0.defer_retire(ptr, reclaim) }
     }
 }
 

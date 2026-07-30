@@ -5,7 +5,7 @@ use seize::Collector;
 
 // Run the test on different configurations of a `HashMap`.
 pub fn with_map<K, V>(mut test: impl FnMut(&dyn Fn() -> HashMap<K, V>)) {
-    let collector = || Collector::new().batch_size(128);
+    let collector = || Collector::new().unwrap().batch_size(128);
 
     // Blocking resize mode.
     if !cfg!(papaya_stress) {
@@ -14,7 +14,7 @@ pub fn with_map<K, V>(mut test: impl FnMut(&dyn Fn() -> HashMap<K, V>)) {
                 HashMap::builder()
                     .collector(collector())
                     .resize_mode(ResizeMode::Blocking)
-                    .build()
+                    .build().unwrap()
             }),
         );
     }
@@ -25,7 +25,7 @@ pub fn with_map<K, V>(mut test: impl FnMut(&dyn Fn() -> HashMap<K, V>)) {
             HashMap::builder()
                 .collector(collector())
                 .resize_mode(ResizeMode::Incremental(1))
-                .build()
+                .build().unwrap()
         }),
     );
 
@@ -36,7 +36,7 @@ pub fn with_map<K, V>(mut test: impl FnMut(&dyn Fn() -> HashMap<K, V>)) {
             HashMap::builder()
                 .collector(collector())
                 .resize_mode(ResizeMode::Incremental(128))
-                .build()
+                .build().unwrap()
         }),
     );
 }
@@ -45,7 +45,7 @@ pub fn with_map<K, V>(mut test: impl FnMut(&dyn Fn() -> HashMap<K, V>)) {
 pub fn with_set<K>(mut test: impl FnMut(&dyn Fn() -> HashSet<K>)) {
     // Blocking resize mode.
     if !cfg!(papaya_stress) {
-        test(&(|| HashSet::builder().resize_mode(ResizeMode::Blocking).build()));
+        test(&(|| HashSet::builder().resize_mode(ResizeMode::Blocking).build().unwrap()));
     }
 
     // Incremental resize mode with a small chunk to stress operations on nested tables.
@@ -53,7 +53,7 @@ pub fn with_set<K>(mut test: impl FnMut(&dyn Fn() -> HashSet<K>)) {
         &(|| {
             HashSet::builder()
                 .resize_mode(ResizeMode::Incremental(1))
-                .build()
+                .build().unwrap()
         }),
     );
 
@@ -63,7 +63,7 @@ pub fn with_set<K>(mut test: impl FnMut(&dyn Fn() -> HashSet<K>)) {
         &(|| {
             HashSet::builder()
                 .resize_mode(ResizeMode::Incremental(128))
-                .build()
+                .build().unwrap()
         }),
     );
 }
